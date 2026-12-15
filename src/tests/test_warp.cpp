@@ -73,7 +73,15 @@ int main() {
         require(translated_crop.valid_pixel_retention_ratio == 1.0,
                 "The translated panorama crop must retain all valid source pixels.");
 
-        std::cout << "PASS: projective inverse warp, exposure compensation, seam finding, multi-band blending, and crop\n";
+        RenderOptions ablation_options;
+        ablation_options.exposure_compensation = false;
+        ablation_options.dynamic_seam_finding = false;
+        ablation_options.multi_band_blending = false;
+        const Image ablation = warpAndBlend(left, right, translation, nullptr, nullptr, ablation_options);
+        require(!ablation.empty() && ablation.width == translated.width && ablation.height == translated.height,
+                "Ablation switches must preserve output geometry and create a valid panorama.");
+
+        std::cout << "PASS: projective inverse warp, optional exposure/seam/multi-band ablations, and crop\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "TEST FAILURE: " << error.what() << '\n';

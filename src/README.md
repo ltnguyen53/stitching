@@ -169,3 +169,14 @@ python scripts/validate_synthetic_homography.py \
 ## 11. Phạm vi phiên bản
 
 Source này là phiên bản CPU tuần tự Homography-only. Không có backend CUDA trong project này. Mọi thông tin về quy trình, tham số và benchmark trong tài liệu được mô tả theo đúng source code đi kèm.
+
+
+## Ablation controls for V0 report
+
+The official V0 run enables exposure compensation, dynamic-programming seam finding, and multi-band blending by default. The following optional command-line flags disable one stage at a time for output-image comparison only:
+
+- `--disable-exposure-compensation`
+- `--disable-seam-finding` (uses a row-wise midpoint overwrite seam)
+- `--disable-multiband-blending` (uses direct feather blending around the selected seam)
+
+Do not use ablation runs as the official V0 timing baseline. The regular benchmark script invokes the executable without these flags, so all three stages remain enabled.

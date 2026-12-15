@@ -25,13 +25,16 @@ struct ProgramOptions {
     int validation_offset = 0;
     std::string reference_image = "left";
     bool strict_quality = false;
+    stitch::RenderOptions render_options;
 };
 
 void printUsage(const char* program_name) {
     std::cout << "USAGE:\n  " << program_name
               << " <left_image_path.jpg> <right_image_path.jpg> <panorama_path.jpg> --version 0"
               << " [--runs N] [--working-dimension PX] [--validation-offset N]"
-              << " [--reference-image left|right] [--strict-quality]\n\n"
+              << " [--reference-image left|right] [--strict-quality]\n"
+              << " [--disable-exposure-compensation] [--disable-seam-finding]"
+              << " [--disable-multiband-blending]\n\n"
               << "Sequential CPU Homography-only implementation using one global projective transform.\n"
               << "Pipeline: resize -> preprocess -> Harris features -> 128D RootSIFT descriptors -> "
               << "matching -> spatial validation split -> Homography RANSAC/validation -> "
@@ -66,6 +69,12 @@ ProgramOptions parseArguments(int argc, char** argv) {
         else if (option == "--validation-offset") options.validation_offset = std::stoi(getArgumentValue(i, argc, argv, option));
         else if (option == "--reference-image") options.reference_image = getArgumentValue(i, argc, argv, option);
         else if (option == "--strict-quality") options.strict_quality = true;
+        else if (option == "--disable-exposure-compensation")
+            options.render_options.exposure_compensation = false;
+        else if (option == "--disable-seam-finding")
+            options.render_options.dynamic_seam_finding = false;
+        else if (option == "--disable-multiband-blending")
+            options.render_options.multi_band_blending = false;
         else if (option == "--help") {
             printUsage(argv[0]);
             std::exit(0);
@@ -126,10 +135,14 @@ int main(int argc, char** argv) {
                   << "WORKING_DIMENSION: " << options.working_dimension << " px\n"
                   << "VALIDATION_OFFSET: " << options.validation_offset << '\n'
                   << "RUNS: " << options.runs << '\n'
+                  << "EXPOSURE_COMPENSATION: " << (options.render_options.exposure_compensation ? "ENABLED" : "DISABLED") << '\n'
+                  << "DYNAMIC_PROGRAMMING_SEAM: " << (options.render_options.dynamic_seam_finding ? "ENABLED" : "DISABLED") << '\n'
+                  << "MULTIBAND_BLENDING: " << (options.render_options.multi_band_blending ? "ENABLED" : "DISABLED") << '\n'
                   << "PIPELINE_DESCRIPTION: " << stitch::pipelineDescription() << '\n';
 
         const stitch::PipelineResult warmup = stitch::runPipeline(
-            image_a, image_b, options.working_dimension, options.validation_offset);
+            image_a, image_b, options.working_dimension, options.validation_offset,
+            options.render_options);
         if (!warmup.success) {
             std::cout << "EXECUTION_STATUS: FAIL\nQUALITY_STATUS: FAIL\n"
                       << "QUALITY_FAILURE: " << warmup.failure_reason << '\n';
@@ -149,7 +162,8 @@ int main(int argc, char** argv) {
         stitch::PipelineResult final_result;
         for (int run_index = 0; run_index < options.runs; ++run_index) {
             final_result = stitch::runPipeline(
-                image_a, image_b, options.working_dimension, options.validation_offset);
+                image_a, image_b, options.working_dimension, options.validation_offset,
+            options.render_options);
             if (!final_result.success) throw std::runtime_error(final_result.failure_reason);
             resample_times.push_back(final_result.times.resample_ms);
             preprocess_times.push_back(final_result.times.preprocess_ms);

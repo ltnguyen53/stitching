@@ -20,7 +20,7 @@
 
 namespace stitch {
 namespace {
-using Clock = std::chrono::steady_clock;
+using Clock = std::chrono::high_resolution_clock;
 
 double elapsedMilliseconds(Clock::time_point start, Clock::time_point end) {
     return std::chrono::duration<double, std::milli>(end - start).count();
@@ -69,7 +69,8 @@ void countKeypointsByScale(const std::vector<Keypoint>& keypoints,
 } // namespace
 
 PipelineResult runPipeline(const Image& image_a, const Image& image_b,
-                           int working_dimension, int holdout_offset) {
+                           int working_dimension, int holdout_offset,
+                           const RenderOptions& render_options) {
     PipelineResult result;
     const Clock::time_point total_start = Clock::now();
     if (image_a.empty() || image_b.empty())
@@ -188,7 +189,7 @@ PipelineResult runPipeline(const Image& image_a, const Image& image_b,
     result.stats.blend_radius_px = render_policy.blend_radius_px;
     result.panorama = warpAndBlend(
         image_a, image_b, homography.b_to_a,
-        &result.stats.crop, nullptr);
+        &result.stats.crop, nullptr, render_options);
     result.times.warp_blend_ms = elapsedMilliseconds(stage_start, Clock::now());
 
     result.stats.output_width = result.panorama.width;

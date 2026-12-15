@@ -298,6 +298,27 @@ std::vector<int> findVerticalSeam(const Image& a, const Image& b,
 }
 
 // Finds the smallest axis-aligned rectangle containing valid pixels and optionally counts them.
+// Simple row-wise overwrite baseline used only for ablation. It places a hard cut
+// at the midpoint of each row's valid overlap and does not inspect image appearance.
+std::vector<int> makeOverwriteSeam(const std::vector<std::uint8_t>& valid_a,
+                                   const std::vector<std::uint8_t>& valid_b,
+                                   int width, int height) {
+    std::vector<int> seam(static_cast<std::size_t>(height), width / 2);
+    for (int y = 0; y < height; ++y) {
+        int left = width;
+        int right = -1;
+        for (int x = 0; x < width; ++x) {
+            const std::size_t i = static_cast<std::size_t>(y) * width + x;
+            if (valid_a[i] && valid_b[i]) {
+                left = std::min(left, x);
+                right = std::max(right, x);
+            }
+        }
+        if (right >= left) seam[static_cast<std::size_t>(y)] = (left + right) / 2;
+    }
+    return seam;
+}
+
 Rect validContentBounds(const std::vector<std::uint8_t>& mask, int width, int height,
                         std::size_t* valid_pixel_count = nullptr) {
     int min_x = width;
@@ -386,7 +407,8 @@ void buildProjectiveLayers(const Image& image_a, const Image& image_b,
 Image warpAndBlend(const Image& image_a, const Image& image_b,
                    const Mat3& b_to_a,
                    PanoramaCropDiagnostics* crop_diagnostics,
-                   WarpDiagnostics* warp_diagnostics) {
+                   WarpDiagnostics* warp_diagnostics,
+                   const RenderOptions& options) {
     if (image_a.empty() || image_b.empty())
         throw std::invalid_argument("Both images must be valid before projective warping.");
 
@@ -404,14 +426,17 @@ Image warpAndBlend(const Image& image_a, const Image& image_b,
     for (std::size_t i = 0; i < pixel_count; ++i)
         valid_union[i] = static_cast<std::uint8_t>(valid_a[i] || valid_b[i]);
 
-    const float exposure_gain = robustLumaGain(
-        warped_a, warped_b, valid_a, valid_b, canvas_width, canvas_height);
-    applyLumaGain(warped_b, valid_b, exposure_gain);
+    if (options.exposure_compensation) {
+        const float exposure_gain = robustLumaGain(
+            warped_a, warped_b, valid_a, valid_b, canvas_width, canvas_height);
+        applyLumaGain(warped_b, valid_b, exposure_gain);
+    }
 
     SeamPathDiagnostics seam_diagnostics;
-    const std::vector<int> seam = findVerticalSeam(
-        warped_a, warped_b, valid_a, valid_b, canvas_width, canvas_height,
-        &seam_diagnostics);
+    const std::vector<int> seam = options.dynamic_seam_finding
+        ? findVerticalSeam(warped_a, warped_b, valid_a, valid_b,
+                           canvas_width, canvas_height, &seam_diagnostics)
+        : makeOverwriteSeam(valid_a, valid_b, canvas_width, canvas_height);
 
     Image panorama;
     panorama.width = canvas_width;
@@ -439,10 +464,15 @@ Image warpAndBlend(const Image& image_a, const Image& image_b,
     const int patch_x0 = std::max(0, seam_min - blend_radius - 4);
     const int patch_x1 = std::min(canvas_width - 1, seam_max + blend_radius + 4);
     if (seam_max >= seam_min && patch_x1 - patch_x0 >= 8) {
-        Image patch = detail::multibandBlendPatch(
-            warped_a, warped_b, valid_a, valid_b, seam,
-            canvas_width, patch_x0, 0, patch_x1 - patch_x0 + 1, canvas_height,
-            blend_radius, blend_policy.blend_max_levels);
+        Image patch = options.multi_band_blending
+            ? detail::multibandBlendPatch(
+                warped_a, warped_b, valid_a, valid_b, seam,
+                canvas_width, patch_x0, 0, patch_x1 - patch_x0 + 1, canvas_height,
+                blend_radius, blend_policy.blend_max_levels)
+            : detail::featherBlendPatch(
+                warped_a, warped_b, valid_a, valid_b, seam,
+                canvas_width, patch_x0, 0, patch_x1 - patch_x0 + 1, canvas_height,
+                blend_radius);
         for (int y = 0; y < canvas_height; ++y) {
             auto* destination = panorama.pixel(patch_x0, y);
             const auto* source = patch.pixel(0, y);

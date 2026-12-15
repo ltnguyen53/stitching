@@ -109,6 +109,48 @@ FloatImage upsampleBilinear(const FloatImage& source, int out_w, int out_h) {
 
 } // namespace
 
+// Blend directly in RGB with a smooth spatial feather mask, without image pyramids.
+Image featherBlendPatch(const Image& a, const Image& b,
+                         const std::vector<std::uint8_t>& valid_a,
+                         const std::vector<std::uint8_t>& valid_b,
+                         const std::vector<int>& seam,
+                         int full_width,
+                         int x0, int y0, int patch_width, int patch_height,
+                         int blend_radius) {
+    Image output;
+    output.width = patch_width;
+    output.height = patch_height;
+    output.pixels.resize(static_cast<std::size_t>(patch_width) * patch_height * 3);
+    const float safe_radius = static_cast<float>(std::max(1, blend_radius));
+    for (int py = 0; py < patch_height; ++py) {
+        const int y = y0 + py;
+        for (int px = 0; px < patch_width; ++px) {
+            const int x = x0 + px;
+            const std::size_t full_index = static_cast<std::size_t>(y) * full_width + x;
+            const bool va = valid_a[full_index] != 0;
+            const bool vb = valid_b[full_index] != 0;
+            const auto* pa = va ? a.pixel(x, y) : (vb ? b.pixel(x, y) : nullptr);
+            const auto* pb = vb ? b.pixel(x, y) : (va ? a.pixel(x, y) : nullptr);
+            float t = 0.0f;
+            if (va && vb) {
+                const float signed_distance = static_cast<float>(x - seam[static_cast<std::size_t>(y)]);
+                t = std::clamp(0.5f + signed_distance / (2.0f * safe_radius), 0.0f, 1.0f);
+                t = t * t * (3.0f - 2.0f * t);
+            } else if (vb) {
+                t = 1.0f;
+            }
+            auto* destination = output.pixel(px, py);
+            for (int c = 0; c < 3; ++c) {
+                const float av = pa ? static_cast<float>(pa[c]) : 0.0f;
+                const float bv = pb ? static_cast<float>(pb[c]) : av;
+                destination[c] = static_cast<std::uint8_t>(std::clamp(
+                    std::lround(av * (1.0f - t) + bv * t), 0L, 255L));
+            }
+        }
+    }
+    return output;
+}
+
 // Blend a seam-local patch at multiple spatial frequencies. Gaussian pyramids represent
 // low-frequency content; Laplacian levels retain band-pass detail. A soft seam mask selects
 // contributions from A and B at every level, then pyramid reconstruction forms the patch.

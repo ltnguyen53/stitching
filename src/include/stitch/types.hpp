@@ -164,6 +164,13 @@ struct WarpDiagnostics {
     double seam_mean_color_difference = 0.0;
 };
 
+// Optional ablation switches for the post-warp enhancement stages. All stages are enabled by default.
+struct RenderOptions {
+    bool exposure_compensation = true;
+    bool dynamic_seam_finding = true;
+    bool multi_band_blending = true;
+};
+
 struct PipelineStats {
     std::size_t keypoints_a = 0;
     std::size_t keypoints_b = 0;

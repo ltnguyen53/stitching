@@ -19,6 +19,9 @@ def main() -> int:
     assert "--reference-image left|right" in help_result.stdout
     assert "--working-dimension PX" in help_result.stdout
     assert "Homography-only" in help_result.stdout
+    assert "--disable-exposure-compensation" in help_result.stdout
+    assert "--disable-seam-finding" in help_result.stdout
+    assert "--disable-multiband-blending" in help_result.stdout
 
     invalid_reference = run_command(
         executable, "missing_left.jpg", "missing_right.jpg", "unused_output.jpg",
