@@ -1,0 +1,17 @@
+detectHarris có nhiều level (5) (?)
+response Harris response đã chuẩn hóa theo pyramid level (?)
+Config::scale_reference_max_dimension -> cố định ? có thay đổi ? tại sao chọn ?
+runPipeline -> policy_a,b :: makeRuntimeScaleConfig tính nhiều thứ nhưng chỉ lấy feature_buget, sigma ?
+
+feature được tạo từ describeGradient128 trên ảnh gray[0,1], và keypoints từ detectHarris
+ -> mapFeaturesToNativeResolution->mapWorkingToNativeCoordinate lại dùng dịch chuyển trung tâm, có đảm bảo không ? 
+
+(!) downSampleSqr2 trong Harris giảm căn(2) theo level, trước khi dùng Bilinear, cần blur để tránh nhiễu tần số (dùng 2D = 1D x 1D)
+
+(!) detectHarrisAtLevel không có comment cụ thể
+
+(!) estimateAffineShape với Config affine_adapt false -> code phức tạp khó hiểu -> có thể không nói trong báo cáo và vấn đáp, thêm comment
+
+(!) dominantOrientations toán hơi căng
+
+(?) resizeArea 

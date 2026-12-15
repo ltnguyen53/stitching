@@ -1,5 +1,5 @@
 
-#include "stitch/model_selection.hpp"
+#include "stitch/validation_split.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -25,11 +25,11 @@ int main() {
         }
     }
 
-    const SpatialMatchSplit first = splitMatchesForModelSelection(
+    const SpatialMatchSplit first = splitMatchesForValidation(
         matches, a, b, width, height, width, height);
-    const SpatialMatchSplit second = splitMatchesForModelSelection(
+    const SpatialMatchSplit second = splitMatchesForValidation(
         matches, a, b, width, height, width, height);
-    const SpatialMatchSplit shifted = splitMatchesForModelSelection(
+    const SpatialMatchSplit shifted = splitMatchesForValidation(
         matches, a, b, width, height, width, height, 1);
     if (first.validation.size() < 12 || first.training.size() + first.validation.size() != matches.size()) {
         std::cerr << "The 20% spatial validation set must not be empty; training set="
@@ -61,7 +61,7 @@ int main() {
     }
 
     std::vector<Match> small(matches.begin(), matches.begin() + 15);
-    const SpatialMatchSplit no_split = splitMatchesForModelSelection(
+    const SpatialMatchSplit no_split = splitMatchesForValidation(
         small, a, b, width, height, width, height);
     if (!no_split.validation.empty() || no_split.training.size() != small.size()) {
         std::cerr << "A small correspondence set must be retained for RANSAC\n";

@@ -124,8 +124,8 @@ def main() -> int:
     challenging_dir = find_pair_directory(args.input_dataset, CHALLENGING_PAIR_ALIASES)
     if challenging_dir is None:
         raise SystemExit(
-            "The challenging pair is missing. The Midterm PDF requires three standard pairs "
-            "from three sites and one challenging pair. Accepted directory names: "
+            "The challenging pair is missing. The prepared benchmark dataset requires three standard pairs "
+            "and one challenging pair. Accepted directory names: "
             "challenge, challenging_pair, pair_challenging, or pair04."
         )
 

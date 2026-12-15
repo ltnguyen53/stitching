@@ -12,7 +12,7 @@ The references below identify the algorithmic foundations relevant to this proje
 
 5. R. Hartley and A. Zisserman, *Multiple View Geometry in Computer Vision*, 2nd ed., Cambridge University Press, 2004. Reference for coordinate normalization, Direct Linear Transformation (DLT), Homography estimation, and two-view geometry.
 
-6. R. Szeliski, *Computer Vision: Algorithms and Applications*, 2nd ed., Springer, 2022. General reference for image alignment, camera models, image warping, and panorama stitching.
+6. R. Szeliski, *Computer Vision: Algorithms and Applications*, 2nd ed., Springer, 2022. General reference for image alignment, projective image warping, and panorama stitching.
 
 7. P. J. Burt and E. H. Adelson, “A Multiresolution Spline with Application to Image Mosaics,” *ACM Transactions on Graphics*, vol. 2, no. 4, pp. 217–236, 1983. Reference for multi-resolution image blending.
 

@@ -2,8 +2,6 @@
 // This module is intentionally private to the stitching library.
 #include "blending.hpp"
 
-#include "stitch/config.hpp"
-#include "stitch/parallax_seam.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -119,10 +117,9 @@ Image multibandBlendPatch(const Image& a, const Image& b,
                           const std::vector<std::uint8_t>& valid_a,
                           const std::vector<std::uint8_t>& valid_b,
                           const std::vector<int>& seam,
-                          int full_width, int full_height,
+                          int full_width,
                           int x0, int y0, int patch_width, int patch_height,
-                          int blend_radius, int max_pyramid_levels,
-                          const std::vector<float>& parallax_risk) {
+                          int blend_radius, int max_pyramid_levels) {
     FloatImage base_a(patch_width, patch_height, 3);
     FloatImage base_b(patch_width, patch_height, 3);
     FloatImage base_mask(patch_width, patch_height, 1);
@@ -143,15 +140,7 @@ Image multibandBlendPatch(const Image& a, const Image& b,
             float t = 0.0f;
             if (va && vb) {
                 const float signed_distance = static_cast<float>(x - seam[static_cast<std::size_t>(y)]);
-                const std::size_t full_index = static_cast<std::size_t>(y) * full_width + x;
-                const float local_risk = parallax_risk.size() ==
-                    static_cast<std::size_t>(full_width) * full_height
-                    ? parallax_risk[full_index] : 0.0f;
-                const int local_radius = adaptiveBlendRadius(
-                    blend_radius, local_risk,
-                    Config::seam_parallax_blend_reduction,
-                    Config::seam_parallax_min_blend_radius_px);
-                t = std::clamp(0.5f + signed_distance / (2.0f * local_radius), 0.0f, 1.0f);
+                t = std::clamp(0.5f + signed_distance / (2.0f * blend_radius), 0.0f, 1.0f);
                 t = t*t*(3.0f - 2.0f*t); // Cubic smoothstep interpolation.
             } else if (vb) {
                 t = 1.0f;
@@ -234,7 +223,6 @@ Image multibandBlendPatch(const Image& a, const Image& b,
     output.pixels.resize(static_cast<std::size_t>(patch_width)*patch_height*3);
     for (std::size_t i = 0; i < output.pixels.size(); ++i)
         output.pixels[i] = static_cast<std::uint8_t>(std::clamp(std::lround(blended.pixels[i]), 0L, 255L));
-    (void)full_height;
     return output;
 }
 

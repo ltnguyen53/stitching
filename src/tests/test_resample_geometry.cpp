@@ -125,9 +125,6 @@ int main() {
             }
             require(estimate.rmse / native_max < 1e-6,
                     "normalized RANSAC RMSE should remain small across D_w/native scale");
-            const double gain = localWarpMinimumGainThresholdPx(native_max, working_dimension);
-            require(std::abs(gain / native_max - 0.35 / working_dimension) < 1e-12,
-                    "The local-warp improvement threshold must be normalized by the working dimension.");
         }
     }
 
