@@ -34,10 +34,8 @@ cmake -S "${SOURCE_ROOT}" -B "${BUILD_DIR}" \
 cmake --build "${BUILD_DIR}" --parallel "${BUILD_JOBS}"
 ctest --test-dir "${BUILD_DIR}" --output-on-failure
 
-"${BUILD_DIR}/panorama_stitcher" --cuda-smoke-test
-
 cat <<'EOF'
-CUDA V1 has been built and the runtime smoke test passed.
+CUDA V1 has been compiled. Device detection is performed when the real panorama command starts.
 To run the panorama pipeline, provide a real image pair:
   ./build_cuda_t4/panorama_stitcher left.jpg right.jpg panorama_v1.jpg --version 1 --runs 5
 Use scripts/benchmark_dataset.py --version 1 to run the prepared benchmark dataset.

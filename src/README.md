@@ -56,7 +56,7 @@ Chọn `Runtime → Change runtime type → T4 GPU`, sau đó chạy:
 bash scripts/build_cuda_colab.sh
 ```
 
-Script build với `STITCH_ENABLE_CUDA=ON`, `CMAKE_CUDA_ARCHITECTURES=75`, chạy regression tests và thực hiện `--cuda-smoke-test`. Smoke test chỉ kiểm tra runtime/kernel cơ bản; nó không phải lệnh chạy panorama.
+Script build với `STITCH_ENABLE_CUDA=ON`, `CMAKE_CUDA_ARCHITECTURES=75`, chạy CPU regression tests. CUDA device information được truy vấn trực tiếp khi chạy panorama V1.
 
 Để chạy V1 với ảnh thật:
 
@@ -184,6 +184,11 @@ python scripts/validate_synthetic_homography.py \
 - `scripts/`: chuẩn bị dataset, benchmark, tuning và kiểm tra dữ liệu tổng hợp.
 - `tests/`: regression tests C++ và Python.
 - `REFERENCES.md`: tài liệu tham khảo cho các thuật toán được sử dụng.
+- `cuda_common/src/cuda_pipeline.cu`: host orchestration (memory, stream, timing, gọi các stage); không chứa kernel body.
+- `cuda_v1/src/Stage1V1.cu` ... `Stage5V1.cu` và ba file con `Stage6V1_Warp.cu`, `Stage6V1_Seam.cu`, `Stage6V1_Blend.cu`: kernel bodies được tách theo stage; Stage 6 tách tiếp theo nhóm Warp/Exposure, Seam và Blending/Crop.
+- `cuda_v1/include/stitch_cuda/v1/cuda_v1_types.cuh`: POD structures dùng chung giữa host và device.
+- `cuda_v1/include/stitch_cuda/v1/cuda_v1_device_helpers.cuh`: helper device dùng chung.
+- `cuda_v1/include/stitch_cuda/v1/stage_kernels.cuh`: host launch-wrapper declarations cho từng kernel.
 
 ## 11. CUDA V1 Basic CUDA — Google Colab NVIDIA T4
 
@@ -201,14 +206,13 @@ Các staging buffer quan trọng dùng page-locked host memory; tài nguyên cho
 
 Các phép tính chính trên GPU gồm resize, grayscale/Gaussian, gradient/Harris response/NMS, orientation/descriptor/RootSIFT, pairwise L2/top-2/ratio/mutual matching, normalized DLT/RANSAC hypothesis scoring, inverse warp, exposure sampling/application, DP seam, multi-band pyramid/blending và crop. Một số bước điều phối nhỏ vẫn ở host: candidate quota/ordering, spatial validation split, seeded RANSAC sample scheduling và best-model control, median selection của exposure, canvas geometry và Quality Gate. Các bước này không thay thế phép tính ảnh chính của từng stage.
 
-### Chạy runtime diagnostic và V1 panorama
+### Chạy V1 panorama
 
 ```bash
-./build_cuda_t4/panorama_stitcher --cuda-smoke-test
 ./build_cuda_t4/panorama_stitcher left.jpg right.jpg panorama_v1.jpg --version 1 --runs 5
 ```
 
-`--cuda-smoke-test` chỉ là phép thử runtime. `--version 1` là pipeline panorama đầy đủ, cần hai ảnh đầu vào.
+`--version 1` chạy trực tiếp pipeline panorama CUDA và cần hai ảnh đầu vào. GPU được truy vấn ngay khi pipeline V1 thật bắt đầu chạy; không có executable kiểm tra CUDA tách rời.
 
 ### Đo thời gian
 
@@ -216,4 +220,4 @@ V1 xuất macro-stage timing, end-to-end, thời gian upload ảnh đầu vào, 
 
 ### Trạng thái xác minh
 
-CPU V0 đã build và 11/11 regression tests PASS trong môi trường phát triển. CUDA V1 source đã được viết và tích hợp vào CMake/CLI, nhưng chưa thể xác minh compile hoặc runtime tại môi trường này vì không có `nvcc` và GPU. Cần chạy script trên Colab T4 trước khi coi V1 là đã được kiểm chứng; không sử dụng số timing CUDA chưa đo thực tế trong báo cáo.
+CPU V0 đã build và 11/11 regression tests PASS sau khi tách stage kernels; CPU implementation không bị thay đổi. Source CUDA được chia theo Stage 1–5 và ba nhóm con của Stage 6; mỗi kernel, device helper và launch wrapper đều có comment giải thích mục đích, input/output và mapping thread/block. Log Colab trước đó đã thất bại compile do các macro CUDART_INF/NAN không được khai báo; bản cập nhật thay chúng bằng các helper IEEE-754 device-safe. Môi trường phát triển hiện tại không có `nvcc` hoặc GPU nên bản cập nhật này chưa được xác nhận compile trên T4. Chạy script trên Colab T4 trước khi báo cáo timing hoặc parity; không sử dụng số timing CUDA chưa đo thực tế.

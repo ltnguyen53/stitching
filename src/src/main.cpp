@@ -34,7 +34,6 @@ struct ProgramOptions {
     int validation_offset = 0;
     std::string reference_image = "left";
     bool strict_quality = false;
-    bool cuda_smoke_test = false;
     stitch::RenderOptions render_options;
 };
 
@@ -46,8 +45,6 @@ void printUsage(const char* program_name) {
         << " [--reference-image left|right] [--strict-quality]\n"
         << " [--disable-exposure-compensation] [--disable-seam-finding]"
         << " [--disable-multiband-blending]\n\n"
-        << "CUDA runtime diagnostic (not a project version):\n  " << program_name
-        << " --cuda-smoke-test\n\n"
         << "Version 0: sequential CPU Homography-only reference pipeline.\n"
         << "Version 1: Basic CUDA panorama pipeline; independent A/B feature branches use separate streams,"
            " then join before matching.\n"
@@ -68,16 +65,10 @@ ProgramOptions parseArguments(int argc, char** argv) {
         printUsage(argv[0]);
         std::exit(0);
     }
-    if (argc == 2 && std::string(argv[1]) == "--cuda-smoke-test") {
-        ProgramOptions options;
-        options.cuda_smoke_test = true;
-        return options;
-    }
     if (argc < 5) {
         printUsage(argv[0]);
         throw std::runtime_error(
-            "Provide two input images, an output image, and --version 0 or --version 1. "
-            "Use --cuda-smoke-test for a standalone runtime diagnostic.");
+            "Provide two input images, an output image, and --version 0 or --version 1.");
     }
 
     ProgramOptions options;
@@ -146,34 +137,7 @@ int main(int argc, char** argv) {
     try {
         const ProgramOptions options = parseArguments(argc, argv);
 
-        if (options.cuda_smoke_test) {
-#if STITCH_HAS_CUDA
-            const stitch::cuda_backend::SmokeTestResult smoke = stitch::cuda_backend::runSmokeTest();
-            const auto& device = smoke.device;
-            const double memory_mib = static_cast<double>(device.total_global_memory_bytes) / (1024.0 * 1024.0);
-            std::cout << std::fixed << std::setprecision(3)
-                      << "PROGRAM: CUDA runtime diagnostic\n"
-                      << "CUDA_BACKEND_STATUS: " << (smoke.passed ? "PASS" : "FAIL") << '\n'
-                      << "CUDA_DEVICE_INDEX: " << device.device_index << '\n'
-                      << "CUDA_DEVICE_NAME: " << device.name << '\n'
-                      << "CUDA_COMPUTE_CAPABILITY: " << device.compute_major << '.' << device.compute_minor << '\n'
-                      << "CUDA_GLOBAL_MEMORY_MIB: " << memory_mib << '\n'
-                      << "CUDA_MULTIPROCESSORS: " << device.multiprocessor_count << '\n'
-                      << "CUDA_WARP_SIZE: " << device.warp_size << '\n'
-                      << "CUDA_MAX_THREADS_PER_BLOCK: " << device.max_threads_per_block << '\n'
-                      << "CUDA_DRIVER_VERSION: " << device.driver_version << '\n'
-                      << "CUDA_RUNTIME_VERSION: " << device.runtime_version << '\n'
-                      << "CUDA_SMOKE_ELEMENTS_CHECKED: " << smoke.elements_checked << '\n'
-                      << "CUDA_SMOKE_OUTPUT_SUM: " << smoke.output_sum << '\n'
-                      << "CUDA_SMOKE_KERNEL_TIME_MS: " << smoke.kernel_time_ms << '\n'
-                      << "CUDA_SMOKE_MESSAGE: " << smoke.message << '\n';
-            return smoke.passed ? 0 : 1;
-#else
-            std::cerr << "CUDA_BACKEND_STATUS: NOT_BUILT\n"
-                      << "Build with -DSTITCH_ENABLE_CUDA=ON in a CUDA toolkit environment.\n";
-            return 2;
-#endif
-        }
+
 
         const stitch::Image left = stitch::loadJpeg(options.left_image_path);
         const stitch::Image right = stitch::loadJpeg(options.right_image_path);

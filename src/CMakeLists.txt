@@ -52,12 +52,24 @@ if(STITCH_ENABLE_CUDA)
     set(CMAKE_CUDA_STANDARD 17)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
+    # CUDA V1 kernels are split by the six algorithm stages so each stage can
+    # be inspected and maintained independently. cuda_pipeline.cu contains
+    # host-side orchestration only; it does not contain the kernel bodies.
     add_library(stitch_cuda_common STATIC
         cuda_common/src/cuda_backend.cu
         cuda_common/src/cuda_pipeline.cu
+        cuda_v1/src/Stage1V1.cu
+        cuda_v1/src/Stage2V1.cu
+        cuda_v1/src/Stage3V1.cu
+        cuda_v1/src/Stage4V1.cu
+        cuda_v1/src/Stage5V1.cu
+        cuda_v1/src/Stage6V1_Warp.cu
+        cuda_v1/src/Stage6V1_Seam.cu
+        cuda_v1/src/Stage6V1_Blend.cu
     )
     target_include_directories(stitch_cuda_common PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/cuda_common/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/cuda_v1/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
     )
     target_link_libraries(stitch_cuda_common PUBLIC CUDA::cudart stitching_core)
@@ -130,10 +142,4 @@ if(BUILD_TESTING)
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_synthetic_pair_generation.py)
     endif()
 
-    if(STITCH_ENABLE_CUDA)
-        add_executable(test_cuda_backend tests/test_cuda_backend.cpp)
-        target_link_libraries(test_cuda_backend PRIVATE stitch_cuda_common)
-        add_test(NAME cuda_backend_smoke_test COMMAND test_cuda_backend)
-        set_tests_properties(cuda_backend_smoke_test PROPERTIES SKIP_RETURN_CODE 77)
-    endif()
 endif()

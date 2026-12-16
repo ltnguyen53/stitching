@@ -6,6 +6,8 @@
 #include "stitch_cuda/cuda_buffer.cuh"
 #include "stitch_cuda/cuda_check.cuh"
 #include "stitch_cuda/cuda_timing.cuh"
+#include "stitch_cuda/v1/cuda_v1_types.cuh"
+#include "stitch_cuda/v1/stage_kernels.cuh"
 #include "stitch/config.hpp"
 #include "stitch/homography.hpp"
 #include "stitch/quality.hpp"
@@ -34,11 +36,14 @@
 namespace stitch::cuda_backend {
 namespace {
 
+using namespace v1_detail;
+
 using Clock = std::chrono::steady_clock;
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kTwoPi = 2.0f * kPi;
 constexpr int kThreads = 256;
 
+// RAII cho hai CUDA events: đánh dấu đầu/cuối một stage trên stream và lấy elapsed time sau khi event kết thúc.
 struct EventPair {
     cudaEvent_t begin = nullptr;
     cudaEvent_t end = nullptr;
@@ -65,6 +70,7 @@ struct EventPair {
 
 // Page-locked host staging enables genuine asynchronous copies and overlap
 // between the two independent A/B image streams.
+// Host staging buffer page-locked. cudaMemcpyAsync cần vùng host phù hợp để copy bất đồng bộ và cho phép overlap giữa hai stream.
 template <typename T>
 class PinnedHostBuffer {
 public:
@@ -95,12 +101,14 @@ private:
     std::size_t count_ = 0;
 };
 
+// Lấy thời gian nhánh A/B theo max(A,B), vì hai stream chạy đồng thời; không cộng chúng như hai công đoạn tuần tự.
 float maxElapsed(EventPair& a, EventPair& b) {
     const float ta = a.elapsed();
     const float tb = b.elapsed();
     return std::max(ta, tb);
 }
 
+// RAII quản lý non-blocking CUDA stream; mỗi ảnh A/B có stream riêng, control stream xử lý stage cần dữ liệu hai ảnh.
 struct StreamOwner {
     cudaStream_t value = nullptr;
     StreamOwner() { STITCH_CUDA_CHECK(cudaStreamCreateWithFlags(&value, cudaStreamNonBlocking)); }
@@ -109,307 +117,24 @@ struct StreamOwner {
     StreamOwner& operator=(const StreamOwner&) = delete;
 };
 
-struct DeviceKeypoint {
-    float x, y, response, angle, scale;
-    int octave;
-};
-
-struct DeviceFeature {
-    float x, y, response, angle, scale;
-    int octave;
-    int keypoint_id;
-    int valid;
-    float descriptor[128];
-};
-
-struct DeviceCandidate {
-    int x, y;
-    float response, offset_x, offset_y;
-};
-
-struct DeviceNearest {
-    int best_index;
-    float best_squared;
-    int second_index;
-    float second_squared;
-    int ratio_pass;
-};
-
-struct DeviceMatch {
-    int index_a;
-    int index_b;
-    float distance;
-    float ratio;
-    int forward_ratio_pass;
-    int reverse_ratio_pass;
-    int mutual_pass;
-    int valid;
-};
-
-struct DevicePoint {
-    double ax, ay, bx, by;
-};
-
-struct DeviceSample {
-    int index[4];
-    int valid;
-};
-
-struct DeviceHypothesis {
-    double h[9];
-    int inliers;
-    double squared_error;
-    int valid;
-};
-
-__device__ __forceinline__ int clampInt(int v, int lo, int hi) {
-    return v < lo ? lo : (v > hi ? hi : v);
-}
-
-__device__ __forceinline__ float sampleGray(const float* image, int width, int height,
-                                             float x, float y) {
-    if (x < 0.0f || y < 0.0f || x > width - 1.0f || y > height - 1.0f) return 0.0f;
-    const int x0 = static_cast<int>(floorf(x));
-    const int y0 = static_cast<int>(floorf(y));
-    const int x1 = min(x0 + 1, width - 1);
-    const int y1 = min(y0 + 1, height - 1);
-    const float dx = x - x0, dy = y - y0;
-    const float p00 = image[y0 * width + x0];
-    const float p10 = image[y0 * width + x1];
-    const float p01 = image[y1 * width + x0];
-    const float p11 = image[y1 * width + x1];
-    return (1.0f - dy) * ((1.0f - dx) * p00 + dx * p10) +
-           dy * ((1.0f - dx) * p01 + dx * p11);
-}
-
-__device__ __forceinline__ float grayGradX(const float* image, int width, int height,
-                                            float x, float y, float step) {
-    return (sampleGray(image, width, height, x + step, y) -
-            sampleGray(image, width, height, x - step, y)) / (2.0f * step);
-}
-
-__device__ __forceinline__ float grayGradY(const float* image, int width, int height,
-                                            float x, float y, float step) {
-    return (sampleGray(image, width, height, x, y + step) -
-            sampleGray(image, width, height, x, y - step)) / (2.0f * step);
-}
-
-__device__ __forceinline__ int reflect101Device(int p, int length) {
-    if (length <= 1) return 0;
-    while (p < 0 || p >= length) {
-        if (p < 0) p = -p;
-        else p = 2 * length - p - 2;
-    }
-    return p;
-}
 
 // -----------------------------------------------------------------------------
 // Stage 1: resampling and preprocessing
 // -----------------------------------------------------------------------------
-__global__ void resizeRgbKernel(const std::uint8_t* src, int src_w, int src_h,
-                                std::uint8_t* dst, int dst_w, int dst_h,
-                                int use_area) {
-    const int out_index = blockIdx.x * blockDim.x + threadIdx.x;
-    const int out_pixels = dst_w * dst_h;
-    if (out_index >= out_pixels) return;
-    const int ox = out_index % dst_w;
-    const int oy = out_index / dst_w;
-    std::uint8_t* out = dst + static_cast<std::size_t>(out_index) * 3;
 
-    if (!use_area) {
-        const double sx = fmin(fmax((ox + 0.5) * src_w / dst_w - 0.5, 0.0), src_w - 1.0);
-        const double sy = fmin(fmax((oy + 0.5) * src_h / dst_h - 0.5, 0.0), src_h - 1.0);
-        const int x0 = static_cast<int>(floor(sx));
-        const int y0 = static_cast<int>(floor(sy));
-        const int x1 = min(x0 + 1, src_w - 1);
-        const int y1 = min(y0 + 1, src_h - 1);
-        const double fx = sx - x0, fy = sy - y0;
-        const std::uint8_t* p00 = src + (static_cast<std::size_t>(y0) * src_w + x0) * 3;
-        const std::uint8_t* p10 = src + (static_cast<std::size_t>(y0) * src_w + x1) * 3;
-        const std::uint8_t* p01 = src + (static_cast<std::size_t>(y1) * src_w + x0) * 3;
-        const std::uint8_t* p11 = src + (static_cast<std::size_t>(y1) * src_w + x1) * 3;
-        for (int c = 0; c < 3; ++c) {
-            const double top = (1.0 - fx) * p00[c] + fx * p10[c];
-            const double bottom = (1.0 - fx) * p01[c] + fx * p11[c];
-            out[c] = static_cast<std::uint8_t>(clampInt(static_cast<int>(round((1.0 - fy) * top + fy * bottom)), 0, 255));
-        }
-        return;
-    }
-
-    const double sx = static_cast<double>(src_w) / dst_w;
-    const double sy = static_cast<double>(src_h) / dst_h;
-    const double xb = ox * sx, xe = (ox + 1) * sx;
-    const double yb = oy * sy, ye = (oy + 1) * sy;
-    const int ix0 = max(0, static_cast<int>(floor(xb)));
-    const int ix1 = min(src_w - 1, static_cast<int>(ceil(xe)) - 1);
-    const int iy0 = max(0, static_cast<int>(floor(yb)));
-    const int iy1 = min(src_h - 1, static_cast<int>(ceil(ye)) - 1);
-    double sums[3] = {0.0, 0.0, 0.0};
-    double weight_sum = 0.0;
-    for (int iy = iy0; iy <= iy1; ++iy) {
-        const double wy = fmax(0.0, fmin(ye, static_cast<double>(iy + 1)) - fmax(yb, static_cast<double>(iy)));
-        for (int ix = ix0; ix <= ix1; ++ix) {
-            const double wx = fmax(0.0, fmin(xe, static_cast<double>(ix + 1)) - fmax(xb, static_cast<double>(ix)));
-            const double weight = wx * wy;
-            if (weight <= 0.0) continue;
-            const std::uint8_t* p = src + (static_cast<std::size_t>(iy) * src_w + ix) * 3;
-            sums[0] += weight * p[0]; sums[1] += weight * p[1]; sums[2] += weight * p[2];
-            weight_sum += weight;
-        }
-    }
-    const double inv = weight_sum > 0.0 ? 1.0 / weight_sum : 0.0;
-    for (int c = 0; c < 3; ++c)
-        out[c] = static_cast<std::uint8_t>(clampInt(static_cast<int>(round(sums[c] * inv)), 0, 255));
-}
-
-__global__ void rgbToGrayKernel(const std::uint8_t* rgb, float* gray, int count) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= count) return;
-    const std::uint8_t* p = rgb + static_cast<std::size_t>(i) * 3;
-    gray[i] = (0.299f * p[0] + 0.587f * p[1] + 0.114f * p[2]) / 255.0f;
-}
-
-__global__ void gaussianHorizontalKernel(const float* src, float* dst,
-                                         int width, int height,
-                                         const float* weights, int radius) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    const int count = width * height;
-    if (i >= count) return;
-    const int x = i % width, y = i / width;
-    float sum = 0.0f;
-    for (int k = -radius; k <= radius; ++k) {
-        const int xx = clampInt(x + k, 0, width - 1);
-        sum += weights[k + radius] * src[y * width + xx];
-    }
-    dst[i] = sum;
-}
-
-__global__ void gaussianVerticalKernel(const float* src, float* dst,
-                                       int width, int height,
-                                       const float* weights, int radius) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    const int count = width * height;
-    if (i >= count) return;
-    const int x = i % width, y = i / width;
-    float sum = 0.0f;
-    for (int k = -radius; k <= radius; ++k) {
-        const int yy = clampInt(y + k, 0, height - 1);
-        sum += weights[k + radius] * src[yy * width + x];
-    }
-    dst[i] = sum;
-}
-
-__global__ void pyramidDownsampleKernel(const float* blurred, float* output,
-                                        int src_w, int src_h, int dst_w, int dst_h,
-                                        float scale_step) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= dst_w * dst_h) return;
-    const int x = i % dst_w, y = i / dst_w;
-    const float sx = (x + 0.5f) * scale_step - 0.5f;
-    const float sy = (y + 0.5f) * scale_step - 0.5f;
-    output[i] = sampleGray(blurred, src_w, src_h, sx, sy);
-}
 
 // -----------------------------------------------------------------------------
 // Stage 2: multi-scale Harris detection. Feature ranking and the V0 cell quota
 // policy are compact host-side bookkeeping; gradient, response and NMS are GPU.
 // -----------------------------------------------------------------------------
-__global__ void gradientProductsKernel(const float* gray, float* ix2, float* iy2,
-                                       float* ixy, int width, int height) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= width * height) return;
-    const int x = i % width, y = i / width;
-    if (x <= 0 || y <= 0 || x >= width - 1 || y >= height - 1) {
-        ix2[i] = iy2[i] = ixy[i] = 0.0f;
-        return;
-    }
-    const float a = gray[(y - 1) * width + x - 1];
-    const float b = gray[(y - 1) * width + x];
-    const float c = gray[(y - 1) * width + x + 1];
-    const float d = gray[y * width + x - 1];
-    const float f = gray[y * width + x + 1];
-    const float g = gray[(y + 1) * width + x - 1];
-    const float h = gray[(y + 1) * width + x];
-    const float q = gray[(y + 1) * width + x + 1];
-    const float gx = (-a + c - 2.0f * d + 2.0f * f - g + q) * 0.125f;
-    const float gy = (-a - 2.0f * b - c + g + 2.0f * h + q) * 0.125f;
-    ix2[i] = gx * gx;
-    iy2[i] = gy * gy;
-    ixy[i] = gx * gy;
-}
 
-__global__ void harrisResponseKernel(const float* ix2, const float* iy2,
-                                     const float* ixy, float* response,
-                                     int width, int height, int border,
-                                     int radius, float k) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= width * height) return;
-    const int x = i % width, y = i / width;
-    if (x < border || y < border || x >= width - border || y >= height - border) {
-        response[i] = 0.0f;
-        return;
-    }
-    double xx = 0.0, yy = 0.0, xy = 0.0;
-    for (int dy = -radius; dy <= radius; ++dy) {
-        for (int dx = -radius; dx <= radius; ++dx) {
-            const int j = (y + dy) * width + x + dx;
-            xx += ix2[j]; yy += iy2[j]; xy += ixy[j];
-        }
-    }
-    const double trace = xx + yy;
-    response[i] = static_cast<float>(xx * yy - xy * xy - k * trace * trace);
-}
-
-__device__ void refinePeakDevice(const float* response, int width, int height,
-                                 int x, int y, float& out_dx, float& out_dy) {
-    out_dx = out_dy = 0.0f;
-    if (x <= 0 || y <= 0 || x >= width - 1 || y >= height - 1) return;
-    const double center = response[y * width + x];
-    const double gx = 0.5 * (response[y * width + x + 1] - response[y * width + x - 1]);
-    const double gy = 0.5 * (response[(y + 1) * width + x] - response[(y - 1) * width + x]);
-    const double hxx = response[y * width + x + 1] - 2.0 * center + response[y * width + x - 1];
-    const double hyy = response[(y + 1) * width + x] - 2.0 * center + response[(y - 1) * width + x];
-    const double hxy = 0.25 * (response[(y + 1) * width + x + 1] - response[(y - 1) * width + x + 1]
-                              - response[(y + 1) * width + x - 1] + response[(y - 1) * width + x - 1]);
-    const double det = hxx * hyy - hxy * hxy;
-    if (!isfinite(det) || fabs(det) < 1e-18) return;
-    const double dx = -(hyy * gx - hxy * gy) / det;
-    const double dy = -(-hxy * gx + hxx * gy) / det;
-    if (!isfinite(dx) || !isfinite(dy) || fabs(dx) > 0.5 || fabs(dy) > 0.5) return;
-    out_dx = static_cast<float>(dx);
-    out_dy = static_cast<float>(dy);
-}
-
-__global__ void harrisNmsCandidateKernel(const float* response, const float* max_response,
-                                         DeviceCandidate* candidates, int* candidate_count,
-                                         int width, int height, int border, int nms_radius,
-                                         float relative_threshold) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= width * height) return;
-    const int x = i % width, y = i / width;
-    if (x < border || y < border || x >= width - border || y >= height - border) return;
-    const float maximum = *max_response;
-    if (!(maximum > 0.0f)) return;
-    const float score = response[i];
-    if (score < maximum * relative_threshold) return;
-    for (int dy = -nms_radius; dy <= nms_radius; ++dy) {
-        for (int dx = -nms_radius; dx <= nms_radius; ++dx) {
-            if (dx == 0 && dy == 0) continue;
-            const float other = response[(y + dy) * width + x + dx];
-            if (other > score || (other == score && (dy < 0 || (dy == 0 && dx < 0)))) return;
-        }
-    }
-    float ox = 0.0f, oy = 0.0f;
-    refinePeakDevice(response, width, height, x, y, ox, oy);
-    const int slot = atomicAdd(candidate_count, 1);
-    candidates[slot] = {x, y, score / maximum, ox, oy};
-}
 
 struct HostCandidate {
     int x = 0, y = 0;
     float response = 0.0f, offset_x = 0.0f, offset_y = 0.0f;
 };
 
+// Device buffers and host candidate metadata belonging to one Harris pyramid level.
 struct HarrisLevelWork {
     int width = 0, height = 0, octave = 0, quota = 0;
     float scale = 1.0f;
@@ -422,6 +147,8 @@ struct HarrisLevelWork {
     std::vector<HostCandidate> host_candidates;
 };
 
+// All resources for one input image. A and B each own one instance and one
+// non-blocking CUDA stream so preprocessing and feature extraction can overlap.
 struct FeatureBranch {
     int native_width = 0, native_height = 0;
     int working_width = 0, working_height = 0;
@@ -453,6 +180,8 @@ struct FeatureBranch {
     int feature_count = 0;
 };
 
+// Host-side deterministic Harris candidate ordering and per-cell quota bookkeeping.
+// Giữ phần ranking/quota của Harris ở host: sort ứng viên theo response và quy tắc tie-break của V0, sau đó phân bổ theo cell.
 void selectCandidatesForLevel(const HarrisLevelWork& level,
                                int max_features_per_cell,
                                std::vector<Keypoint>& output) {
@@ -500,6 +229,8 @@ void selectCandidatesForLevel(const HarrisLevelWork& level,
 // Allocate every A/B scale-space buffer before either stream starts its Harris
 // kernels. This avoids cudaMalloc-induced device synchronization between the
 // independent image branches.
+// Allocate per-scale device buffers before either image stream enqueues work.
+// Cấp phát buffer cho từng scale của Harris trước khi enqueue kernel để tránh allocation đồng bộ xen giữa hai stream.
 void allocateScaleSpaceAndHarris(FeatureBranch& branch,
                                  const RuntimeScaleConfig& policy) {
     branch.harris_levels.clear();
@@ -552,6 +283,8 @@ void allocateScaleSpaceAndHarris(FeatureBranch& branch,
     }
 }
 
+// Enqueue the multi-scale Harris kernels for one image on its dedicated stream.
+// Enqueue Gaussian pyramid, gradient products, Harris response, reduction max và NMS cho một ảnh trên stream tương ứng.
 void enqueueScaleSpaceAndHarris(FeatureBranch& branch, cudaStream_t stream) {
     STITCH_CUDA_CHECK(cudaMemcpyAsync(branch.d_pyramid_weights.data(), branch.pinned_pyramid_weights.data(),
         branch.pinned_pyramid_weights.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
@@ -564,22 +297,11 @@ void enqueueScaleSpaceAndHarris(FeatureBranch& branch, cudaStream_t stream) {
         const int count = current_w * current_h;
         const int blocks = (count + kThreads - 1) / kThreads;
         STITCH_CUDA_CHECK(cudaMemsetAsync(level.candidate_count.data(), 0, sizeof(int), stream));
-        gradientProductsKernel<<<blocks, kThreads, 0, stream>>>(
-            current, level.ix2.data(), level.iy2.data(), level.ixy.data(), current_w, current_h);
-        STITCH_CUDA_CHECK_LAST_KERNEL();
-        harrisResponseKernel<<<blocks, kThreads, 0, stream>>>(
-            level.ix2.data(), level.iy2.data(), level.ixy.data(), level.response.data(),
-            current_w, current_h, Config::scale_space_border,
-            Config::harris_window_radius, Config::harris_k);
-        STITCH_CUDA_CHECK_LAST_KERNEL();
+        launchGradientProductsKernel(current, level.ix2.data(), level.iy2.data(), level.ixy.data(), current_w, current_h, blocks, kThreads, stream);
+        launchHarrisResponseKernel(level.ix2.data(), level.iy2.data(), level.ixy.data(), level.response.data(), current_w, current_h, Config::scale_space_border, Config::harris_window_radius, Config::harris_k, blocks, kThreads, stream);
         STITCH_CUDA_CHECK(cub::DeviceReduce::Max(level.reduce_temp.data(), level.reduce_temp_bytes,
             level.response.data(), level.maximum.data(), count, stream));
-        harrisNmsCandidateKernel<<<blocks, kThreads, 0, stream>>>(
-            level.response.data(), level.maximum.data(), level.candidates.data(),
-            level.candidate_count.data(), current_w, current_h,
-            Config::scale_space_border, Config::nms_radius,
-            Config::relative_harris_threshold);
-        STITCH_CUDA_CHECK_LAST_KERNEL();
+        launchHarrisNmsCandidateKernel(level.response.data(), level.maximum.data(), level.candidates.data(), level.candidate_count.data(), current_w, current_h, Config::scale_space_border, Config::nms_radius, Config::relative_harris_threshold, blocks, kThreads, stream);
 
         if (octave + 1 < branch.harris_levels.size()) {
             const int next_w = branch.harris_levels[octave + 1].width;
@@ -587,22 +309,17 @@ void enqueueScaleSpaceAndHarris(FeatureBranch& branch, cudaStream_t stream) {
             DeviceBuffer<float>& temp = branch.pyramid_temp[octave];
             DeviceBuffer<float>& blurred = branch.pyramid_blurred[octave];
             DeviceBuffer<float>& next = branch.pyramid[octave];
-            gaussianHorizontalKernel<<<blocks, kThreads, 0, stream>>>(
-                current, temp.data(), current_w, current_h, branch.d_pyramid_weights.data(), 2);
-            STITCH_CUDA_CHECK_LAST_KERNEL();
-            gaussianVerticalKernel<<<blocks, kThreads, 0, stream>>>(
-                temp.data(), blurred.data(), current_w, current_h, branch.d_pyramid_weights.data(), 2);
-            STITCH_CUDA_CHECK_LAST_KERNEL();
+            launchGaussianHorizontalKernel(current, temp.data(), current_w, current_h, branch.d_pyramid_weights.data(), 2, blocks, kThreads, stream);
+            launchGaussianVerticalKernel(temp.data(), blurred.data(), current_w, current_h, branch.d_pyramid_weights.data(), 2, blocks, kThreads, stream);
             const int next_count = next_w * next_h;
-            pyramidDownsampleKernel<<<(next_count + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
-                blurred.data(), next.data(), current_w, current_h, next_w, next_h,
-                Config::scale_space_step);
-            STITCH_CUDA_CHECK_LAST_KERNEL();
+            launchPyramidDownsampleKernel(blurred.data(), next.data(), current_w, current_h, next_w, next_h, Config::scale_space_step, (next_count + kThreads - 1) / kThreads, kThreads, stream);
             current = next.data();
         }
     }
 }
 
+// Synchronize this image branch and retrieve only compact candidate metadata for host ordering.
+// Đồng bộ đúng nhánh ảnh, copy danh sách candidate cần ranking về host và chọn keypoint theo quota; đây là bước bookkeeping nhỏ còn ở CPU.
 void retrieveHarrisCandidates(FeatureBranch& branch, cudaStream_t stream,
                               const RuntimeScaleConfig& policy) {
     // First collect candidate counts from both A and B streams. Counts are tiny; the
@@ -671,242 +388,18 @@ struct IsValidDeviceFeature {
     }
 };
 
-__global__ void mapFeaturesToNativeKernel(DeviceFeature* features, int count,
-                                          float scale_x, float scale_y,
-                                          float scale_support) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= count) return;
-    features[i].x = (features[i].x + 0.5f) * scale_x - 0.5f;
-    features[i].y = (features[i].y + 0.5f) * scale_y - 0.5f;
-    features[i].scale *= scale_support;
-}
 
 // -----------------------------------------------------------------------------
 // Stage 3: SIFT-like orientation, 4x4x8 descriptor and RootSIFT normalization.
 // One CUDA thread handles one keypoint in this intentionally straightforward V1.
 // -----------------------------------------------------------------------------
-__global__ void describeKeypointsKernel(const float* gray, int width, int height,
-                                        const DeviceKeypoint* keypoints, int count,
-                                        DeviceFeature* features) {
-    const int id = blockIdx.x * blockDim.x + threadIdx.x;
-    if (id >= count) return;
-    DeviceFeature feature{};
-    const DeviceKeypoint kp = keypoints[id];
-    feature.x = kp.x; feature.y = kp.y; feature.response = kp.response;
-    feature.scale = fminf(fmaxf(kp.scale, 1.0f), 4.0f);
-    feature.octave = kp.octave;
-    feature.keypoint_id = id;
-    feature.valid = 0;
-    // Write a deterministic invalid record before any early return. The host
-    // later compacts only valid descriptors after copying the result array.
-    features[id] = feature;
 
-    const float scale = feature.scale;
-    const float radius = 8.0f * scale;
-    const float sigma = 5.0f * scale;
-    const float inv2sigma2 = 1.0f / (2.0f * sigma * sigma);
-    const int samples = static_cast<int>(ceilf(radius / scale));
-    float hist[36] = {};
-    for (int iy = -samples; iy <= samples; ++iy) {
-        for (int ix = -samples; ix <= samples; ++ix) {
-            const float dx = ix * scale, dy = iy * scale;
-            const float x = kp.x + dx, y = kp.y + dy;
-            if (x < 1.0f + scale || y < 1.0f + scale ||
-                x >= width - 1.0f - scale || y >= height - 1.0f - scale) continue;
-            const float gx = grayGradX(gray, width, height, x, y, scale);
-            const float gy = grayGradY(gray, width, height, x, y, scale);
-            const float magnitude = hypotf(gx, gy) * expf(-(dx * dx + dy * dy) * inv2sigma2);
-            float angle = atan2f(gy, gx);
-            if (angle < 0.0f) angle += kTwoPi;
-            const float bin = angle * (36.0f / kTwoPi);
-            const int b0 = static_cast<int>(floorf(bin)) % 36;
-            const int b1 = (b0 + 1) % 36;
-            const float t = bin - floorf(bin);
-            hist[b0] += magnitude * (1.0f - t);
-            hist[b1] += magnitude * t;
-        }
-    }
-    float smooth[36];
-    for (int pass = 0; pass < 6; ++pass) {
-        for (int i = 0; i < 36; ++i)
-            smooth[i] = 0.25f * hist[(i + 35) % 36] + 0.50f * hist[i] + 0.25f * hist[(i + 1) % 36];
-        for (int i = 0; i < 36; ++i) hist[i] = smooth[i];
-    }
-    float maximum = 0.0f;
-    int best_bin = -1;
-    for (int i = 0; i < 36; ++i) {
-        if (hist[i] > maximum) { maximum = hist[i]; best_bin = i; }
-    }
-    if (!(maximum > 1e-10f) || best_bin < 0 || !isfinite(maximum)) return;
-
-    // V0 keeps one dominant orientation. It orders local peaks by strength then angle;
-    // the highest histogram bin is the deterministic fallback when there is no peak.
-    int chosen = -1;
-    float chosen_strength = -1.0f;
-    for (int i = 0; i < 36; ++i) {
-        const float left = hist[(i + 35) % 36];
-        const float center = hist[i];
-        const float right = hist[(i + 1) % 36];
-        const bool local = center >= left && center >= right && (center > left || center > right);
-        if (local && center >= 0.80f * maximum && center > chosen_strength) {
-            chosen = i; chosen_strength = center;
-        }
-    }
-    if (chosen < 0) chosen = best_bin;
-    const float left = hist[(chosen + 35) % 36];
-    const float center = hist[chosen];
-    const float right = hist[(chosen + 1) % 36];
-    const float denominator = left - 2.0f * center + right;
-    const float offset = fabsf(denominator) > 1e-8f
-        ? fminf(0.5f, fmaxf(-0.5f, 0.5f * (left - right) / denominator)) : 0.0f;
-    float orientation = fmodf((chosen + offset) * (kTwoPi / 36.0f) + kTwoPi, kTwoPi);
-    feature.angle = orientation;
-
-    constexpr float kSqrt2 = 1.41421356237f;
-    const float border = (kSqrt2 * 7.5f + 1.0f) * scale + 1.0f;
-    if (kp.x < border || kp.y < border || kp.x >= width - border || kp.y >= height - border) return;
-
-    float descriptor[128] = {};
-    const float cosine = cosf(orientation), sine = sinf(orientation);
-    const float sigma_desc = 8.0f * scale;
-    const float inv_desc = 1.0f / (2.0f * sigma_desc * sigma_desc);
-    for (int sy = 0; sy < 16; ++sy) {
-        for (int sx = 0; sx < 16; ++sx) {
-            const float px = (sx - 7.5f) * scale;
-            const float py = (sy - 7.5f) * scale;
-            const float rx = px * cosine - py * sine;
-            const float ry = px * sine + py * cosine;
-            const float x = kp.x + rx, y = kp.y + ry;
-            if (x < scale + 1.0f || y < scale + 1.0f ||
-                x >= width - scale - 1.0f || y >= height - scale - 1.0f) continue;
-            const float gx = grayGradX(gray, width, height, x, y, scale);
-            const float gy = grayGradY(gray, width, height, x, y, scale);
-            const float magnitude = hypotf(gx, gy) * expf(-(rx * rx + ry * ry) * inv_desc);
-            float theta = atan2f(gy, gx) - orientation;
-            while (theta < 0.0f) theta += kTwoPi;
-            while (theta >= kTwoPi) theta -= kTwoPi;
-            const float obin = theta * (8.0f / kTwoPi);
-            const int o0 = static_cast<int>(floorf(obin)) % 8;
-            const int o1 = (o0 + 1) % 8;
-            const float ot = obin - floorf(obin);
-            const float cbin = (rx / scale + 8.0f) / 4.0f - 0.5f;
-            const float rbin = (ry / scale + 8.0f) / 4.0f - 0.5f;
-            const int c0 = static_cast<int>(floorf(cbin));
-            const int r0 = static_cast<int>(floorf(rbin));
-            const float ct = cbin - c0, rt = rbin - r0;
-            for (int dr = 0; dr <= 1; ++dr) {
-                for (int dc = 0; dc <= 1; ++dc) {
-                    const int rr = r0 + dr, cc = c0 + dc;
-                    if (rr < 0 || rr >= 4 || cc < 0 || cc >= 4) continue;
-                    const float sw = (dr ? rt : 1.0f - rt) * (dc ? ct : 1.0f - ct);
-                    const int base = (rr * 4 + cc) * 8;
-                    descriptor[base + o0] += magnitude * sw * (1.0f - ot);
-                    descriptor[base + o1] += magnitude * sw * ot;
-                }
-            }
-        }
-    }
-
-    double l1 = 0.0;
-    for (int i = 0; i < 128; ++i) l1 += fmaxf(0.0f, descriptor[i]);
-    if (!(l1 > 1e-12) || !isfinite(l1)) return;
-    double l2sq = 0.0;
-    for (int i = 0; i < 128; ++i) {
-        descriptor[i] = sqrtf(static_cast<float>(fmaxf(0.0f, descriptor[i]) / l1));
-        l2sq += static_cast<double>(descriptor[i]) * descriptor[i];
-    }
-    const double l2 = sqrt(l2sq);
-    if (!(l2 > 1e-12) || !isfinite(l2)) return;
-    for (int i = 0; i < 128; ++i) feature.descriptor[i] = static_cast<float>(descriptor[i] / l2);
-    feature.valid = 1;
-    features[id] = feature;
-}
 
 // -----------------------------------------------------------------------------
 // Stage 4: brute-force squared-L2 matching, nearest two in both directions,
 // Lowe ratio and mutual cross-check. Sorting and duplicate bookkeeping are host-side.
 // -----------------------------------------------------------------------------
-__global__ void pairwiseDistanceKernel(const DeviceFeature* a, int na,
-                                       const DeviceFeature* b, int nb,
-                                       float* distances, unsigned long long* scale_rejected) {
-    const int pair = blockIdx.x * blockDim.x + threadIdx.x;
-    const int total = na * nb;
-    if (pair >= total) return;
-    const int i = pair / nb, j = pair % nb;
-    const float sa = fmaxf(a[i].scale, 1e-6f);
-    const float sb = fmaxf(b[j].scale, 1e-6f);
-    const float scale_ratio = fmaxf(sa, sb) / fminf(sa, sb);
-    if (!a[i].valid || !b[j].valid || scale_ratio > Config::max_match_scale_ratio) {
-        distances[pair] = CUDART_INF_F;
-        if (scale_ratio > Config::max_match_scale_ratio) atomicAdd(scale_rejected, 1ULL);
-        return;
-    }
-    // CPU V0 accumulates squared L2 in double precision before returning float.
-    double sum = 0.0;
-    for (int k = 0; k < 128; ++k) {
-        const double diff = static_cast<double>(a[i].descriptor[k]) -
-                            static_cast<double>(b[j].descriptor[k]);
-        sum += diff * diff;
-    }
-    const double max_d2 = static_cast<double>(Config::max_descriptor_distance) *
-                          Config::max_descriptor_distance;
-    distances[pair] = sum <= max_d2 ? static_cast<float>(sum) : CUDART_INF_F;
-}
 
-__global__ void nearestTwoKernel(const float* distances, int na, int nb,
-                                 DeviceNearest* nearest, int reverse) {
-    const int query = blockIdx.x * blockDim.x + threadIdx.x;
-    const int query_count = reverse ? nb : na;
-    const int candidate_count = reverse ? na : nb;
-    if (query >= query_count) return;
-    DeviceNearest best{-1, CUDART_INF_F, -1, CUDART_INF_F, 0};
-    for (int j = 0; j < candidate_count; ++j) {
-        const float d = reverse ? distances[static_cast<std::size_t>(j) * nb + query]
-                                : distances[static_cast<std::size_t>(query) * nb + j];
-        if (!isfinite(d)) continue;
-        if (d < best.best_squared) {
-            best.second_squared = best.best_squared;
-            best.second_index = best.best_index;
-            best.best_squared = d;
-            best.best_index = j;
-        } else if (d < best.second_squared) {
-            best.second_squared = d;
-            best.second_index = j;
-        }
-    }
-    const float max_d2 = Config::max_descriptor_distance * Config::max_descriptor_distance;
-    const float second = isfinite(best.second_squared) ? best.second_squared : max_d2;
-    const float ratio2 = Config::ratio_threshold * Config::ratio_threshold;
-    best.ratio_pass = (best.best_index >= 0 && best.best_squared < ratio2 * second) ? 1 : 0;
-    nearest[query] = best;
-}
-
-__global__ void ratioMutualKernel(const DeviceNearest* forward,
-                                  const DeviceNearest* reverse,
-                                  DeviceMatch* output, int na, int nb) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= na) return;
-    DeviceMatch match{-1, -1, 0.0f, 1.0f, 0, 0, 0, 0};
-    const DeviceNearest f = forward[i];
-    if (f.best_index < 0 || !f.ratio_pass) { output[i] = match; return; }
-    match.forward_ratio_pass = 1;
-    const int j = f.best_index;
-    if (j < 0 || j >= nb) { output[i] = match; return; }
-    const DeviceNearest r = reverse[j];
-    match.reverse_ratio_pass = r.ratio_pass;
-    if (Config::mutual_cross_check && (r.best_index != i || !r.ratio_pass)) {
-        output[i] = match; return;
-    }
-    match.index_a = i;
-    match.index_b = j;
-    match.distance = sqrtf(fmaxf(0.0f, f.best_squared));
-    const float max_d2 = Config::max_descriptor_distance * Config::max_descriptor_distance;
-    const float second = isfinite(f.second_squared) ? f.second_squared : max_d2;
-    match.ratio = sqrtf(fmaxf(0.0f, f.best_squared) / fmaxf(1e-12f, second));
-    match.mutual_pass = 1;
-    match.valid = 1;
-    output[i] = match;
-}
 
 // -----------------------------------------------------------------------------
 // Stage 5: normalized four-point DLT and RANSAC scoring on GPU.
@@ -914,656 +407,23 @@ __global__ void ratioMutualKernel(const DeviceNearest* forward,
 // early-stop decision in iteration order. Each hypothesis fit and its symmetric
 // transfer-error scoring are performed by a CUDA thread.
 // -----------------------------------------------------------------------------
-__device__ bool normalizePointSetDevice(const DevicePoint* points,
-                                        const int* indices, int count, bool source_b,
-                                        double& cx, double& cy, double& scale) {
-    cx = cy = 0.0;
-    for (int i = 0; i < count; ++i) {
-        const DevicePoint p = points[indices ? indices[i] : i];
-        cx += source_b ? p.bx : p.ax;
-        cy += source_b ? p.by : p.ay;
-    }
-    cx /= count; cy /= count;
-    double mean_distance = 0.0;
-    for (int i = 0; i < count; ++i) {
-        const DevicePoint p = points[indices ? indices[i] : i];
-        const double x = (source_b ? p.bx : p.ax) - cx;
-        const double y = (source_b ? p.by : p.ay) - cy;
-        mean_distance += sqrt(x * x + y * y);
-    }
-    mean_distance /= count;
-    if (!(mean_distance >= 1e-9) || !isfinite(mean_distance)) return false;
-    scale = sqrt(2.0) / mean_distance;
-    return isfinite(scale) && scale > 0.0;
-}
 
-__device__ bool smallestEigenvector9Device(double* matrix, double* eigenvector) {
-    double vectors[81];
-    for (int r = 0; r < 9; ++r)
-        for (int c = 0; c < 9; ++c)
-            vectors[r * 9 + c] = (r == c) ? 1.0 : 0.0;
-    for (int iteration = 0; iteration < 2000; ++iteration) {
-        int p = 0, q = 1;
-        double largest = 0.0;
-        for (int r = 0; r < 9; ++r) {
-            for (int c = r + 1; c < 9; ++c) {
-                const double value = fabs(matrix[r * 9 + c]);
-                if (value > largest) { largest = value; p = r; q = c; }
-            }
-        }
-        if (largest < 1e-13) break;
-        const double app = matrix[p * 9 + p];
-        const double aqq = matrix[q * 9 + q];
-        const double apq = matrix[p * 9 + q];
-        if (fabs(apq) < 1e-18) continue;
-        const double tau = (aqq - app) / (2.0 * apq);
-        const double t = (tau >= 0.0 ? 1.0 : -1.0) / (fabs(tau) + sqrt(1.0 + tau * tau));
-        const double cosine = 1.0 / sqrt(1.0 + t * t);
-        const double sine = t * cosine;
-        for (int k = 0; k < 9; ++k) {
-            if (k == p || k == q) continue;
-            const double akp = matrix[k * 9 + p];
-            const double akq = matrix[k * 9 + q];
-            matrix[k * 9 + p] = matrix[p * 9 + k] = cosine * akp - sine * akq;
-            matrix[k * 9 + q] = matrix[q * 9 + k] = sine * akp + cosine * akq;
-        }
-        matrix[p * 9 + p] = app - t * apq;
-        matrix[q * 9 + q] = aqq + t * apq;
-        matrix[p * 9 + q] = matrix[q * 9 + p] = 0.0;
-        for (int k = 0; k < 9; ++k) {
-            const double vkp = vectors[k * 9 + p];
-            const double vkq = vectors[k * 9 + q];
-            vectors[k * 9 + p] = cosine * vkp - sine * vkq;
-            vectors[k * 9 + q] = sine * vkp + cosine * vkq;
-        }
-    }
-    int smallest = 0;
-    for (int i = 1; i < 9; ++i)
-        if (matrix[i * 9 + i] < matrix[smallest * 9 + smallest]) smallest = i;
-    double norm2 = 0.0;
-    for (int i = 0; i < 9; ++i) {
-        eigenvector[i] = vectors[i * 9 + smallest];
-        norm2 += eigenvector[i] * eigenvector[i];
-    }
-    const double norm = sqrt(norm2);
-    if (!(norm > 1e-12) || !isfinite(norm)) return false;
-    for (int i = 0; i < 9; ++i) eigenvector[i] /= norm;
-    return true;
-}
-
-__device__ void multiply3Device(const double* a, const double* b, double* c) {
-    for (int r = 0; r < 3; ++r)
-        for (int col = 0; col < 3; ++col) {
-            c[r * 3 + col] = 0.0;
-            for (int k = 0; k < 3; ++k) c[r * 3 + col] += a[r * 3 + k] * b[k * 3 + col];
-        }
-}
-
-__device__ bool invert3Device(const double* m, double* inverse) {
-    const double a=m[0], b=m[1], c=m[2], d=m[3], e=m[4], f=m[5], g=m[6], h=m[7], i=m[8];
-    const double det = a*(e*i-f*h)-b*(d*i-f*g)+c*(d*h-e*g);
-    if (!isfinite(det) || fabs(det) < 1e-14) return false;
-    const double s = 1.0 / det;
-    inverse[0]=(e*i-f*h)*s; inverse[1]=(c*h-b*i)*s; inverse[2]=(b*f-c*e)*s;
-    inverse[3]=(f*g-d*i)*s; inverse[4]=(a*i-c*g)*s; inverse[5]=(c*d-a*f)*s;
-    inverse[6]=(d*h-e*g)*s; inverse[7]=(b*g-a*h)*s; inverse[8]=(a*e-b*d)*s;
-    return true;
-}
-
-__device__ bool fitNormalizedDltDevice(const DevicePoint* points,
-                                       const int* indices, int count, double* h) {
-    double cxs, cys, ss, cxd, cyd, sd;
-    if (!normalizePointSetDevice(points, indices, count, true, cxs, cys, ss) ||
-        !normalizePointSetDevice(points, indices, count, false, cxd, cyd, sd)) return false;
-    double ata[81];
-    for (int i = 0; i < 81; ++i) ata[i] = 0.0;
-    for (int n = 0; n < count; ++n) {
-        const DevicePoint p = points[indices ? indices[n] : n];
-        const double sx = (p.bx - cxs) * ss;
-        const double sy = (p.by - cys) * ss;
-        const double dx = (p.ax - cxd) * sd;
-        const double dy = (p.ay - cyd) * sd;
-        const double row_u[9] = {-sx,-sy,-1.0,0.0,0.0,0.0,dx*sx,dx*sy,dx};
-        const double row_v[9] = {0.0,0.0,0.0,-sx,-sy,-1.0,dy*sx,dy*sy,dy};
-        for (int r = 0; r < 9; ++r) {
-            for (int c = 0; c < 9; ++c) {
-                ata[r * 9 + c] += row_u[r] * row_u[c] + row_v[r] * row_v[c];
-            }
-        }
-    }
-    double eigen[9];
-    if (!smallestEigenvector9Device(ata, eigen)) return false;
-    const double hn[9] = {eigen[0],eigen[1],eigen[2],eigen[3],eigen[4],eigen[5],eigen[6],eigen[7],eigen[8]};
-    const double inv_dst[9] = {1.0/sd,0.0,cxd,0.0,1.0/sd,cyd,0.0,0.0,1.0};
-    const double src_norm[9] = {ss,0.0,-ss*cxs,0.0,ss,-ss*cys,0.0,0.0,1.0};
-    double temp[9];
-    multiply3Device(hn, src_norm, temp);
-    multiply3Device(inv_dst, temp, h);
-    double scale = h[8];
-    if (fabs(scale) < 1e-10) {
-        double norm2 = 0.0;
-        for (int i = 0; i < 9; ++i) norm2 += h[i] * h[i];
-        scale = sqrt(norm2);
-    }
-    if (!isfinite(scale) || fabs(scale) < 1e-12) return false;
-    for (int i = 0; i < 9; ++i) {
-        h[i] /= scale;
-        if (!isfinite(h[i])) return false;
-    }
-    return true;
-}
-
-__device__ __forceinline__ double transferErrorDevice(const double* h,
-                                                       double x, double y,
-                                                       double tx, double ty) {
-    const double z = h[6] * x + h[7] * y + h[8];
-    if (!isfinite(z) || fabs(z) < 1e-12) return 1e12;
-    const double px = (h[0] * x + h[1] * y + h[2]) / z;
-    const double py = (h[3] * x + h[4] * y + h[5]) / z;
-    if (!isfinite(px) || !isfinite(py)) return 1e12;
-    const double dx = px - tx, dy = py - ty;
-    return sqrt(dx * dx + dy * dy);
-}
-
-__global__ void fitAndScoreHypothesesKernel(const DevicePoint* points, int point_count,
-                                            const DeviceSample* samples, int sample_count,
-                                            double threshold, DeviceHypothesis* results) {
-    const int iteration = blockIdx.x * blockDim.x + threadIdx.x;
-    if (iteration >= sample_count) return;
-    DeviceHypothesis output{};
-    output.valid = 0;
-    output.inliers = 0;
-    output.squared_error = 0.0;
-    const DeviceSample sample = samples[iteration];
-    if (!sample.valid) { results[iteration] = output; return; }
-    double h[9], inverse[9];
-    if (!fitNormalizedDltDevice(points, sample.index, 4, h) || !invert3Device(h, inverse)) {
-        results[iteration] = output; return;
-    }
-    int count = 0;
-    double sum = 0.0;
-    for (int i = 0; i < point_count; ++i) {
-        const DevicePoint p = points[i];
-        const double ef = transferErrorDevice(h, p.bx, p.by, p.ax, p.ay);
-        const double eb = transferErrorDevice(inverse, p.ax, p.ay, p.bx, p.by);
-        const double error = sqrt(0.5 * (ef * ef + eb * eb));
-        if (error <= threshold) { ++count; sum += error * error; }
-    }
-    for (int i = 0; i < 9; ++i) output.h[i] = h[i];
-    output.inliers = count;
-    output.squared_error = sum;
-    output.valid = 1;
-    results[iteration] = output;
-}
-
-__global__ void classifyHomographyInliersKernel(const DevicePoint* points, int count,
-                                                const double* h, const double* inverse,
-                                                double threshold, int* flags) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= count) return;
-    const DevicePoint p = points[i];
-    const double ef = transferErrorDevice(h, p.bx, p.by, p.ax, p.ay);
-    const double eb = transferErrorDevice(inverse, p.ax, p.ay, p.bx, p.by);
-    const double error = sqrt(0.5 * (ef * ef + eb * eb));
-    flags[i] = (error <= threshold) ? 1 : 0;
-}
-
-__global__ void refitHomographyKernel(const DevicePoint* points, const int* inlier_indices,
-                                      int inlier_count, double* output_h, int* success) {
-    if (blockIdx.x != 0 || threadIdx.x != 0) return;
-    *success = 0;
-    double h[9];
-    if (!fitNormalizedDltDevice(points, inlier_indices, inlier_count, h)) return;
-    for (int i = 0; i < 9; ++i) output_h[i] = h[i];
-    *success = 1;
-}
 
 // -----------------------------------------------------------------------------
 // Stage 6: projective inverse warp, exposure gain, DP seam and multi-band blend.
 // -----------------------------------------------------------------------------
-__global__ void inverseWarpKernel(const std::uint8_t* src_a, int aw, int ah,
-                                  const std::uint8_t* src_b, int bw, int bh,
-                                  std::uint8_t* warped_a, std::uint8_t* warped_b,
-                                  std::uint8_t* valid_a, std::uint8_t* valid_b,
-                                  int canvas_w, int canvas_h,
-                                  const double* canvas_to_a, const double* canvas_to_b) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= canvas_w * canvas_h) return;
-    const int x = i % canvas_w, y = i / canvas_w;
-    double za = canvas_to_a[6] * x + canvas_to_a[7] * y + canvas_to_a[8];
-    double zb = canvas_to_b[6] * x + canvas_to_b[7] * y + canvas_to_b[8];
-    double ax = 0.0, ay = 0.0, bx = 0.0, by = 0.0;
-    bool va = false, vb = false;
-    if (isfinite(za) && fabs(za) > 1e-12) {
-        ax = (canvas_to_a[0] * x + canvas_to_a[1] * y + canvas_to_a[2]) / za;
-        ay = (canvas_to_a[3] * x + canvas_to_a[4] * y + canvas_to_a[5]) / za;
-        va = isfinite(ax) && isfinite(ay) && ax >= 0.0 && ay >= 0.0 && ax <= aw - 1.0 && ay <= ah - 1.0;
-    }
-    if (isfinite(zb) && fabs(zb) > 1e-12) {
-        bx = (canvas_to_b[0] * x + canvas_to_b[1] * y + canvas_to_b[2]) / zb;
-        by = (canvas_to_b[3] * x + canvas_to_b[4] * y + canvas_to_b[5]) / zb;
-        vb = isfinite(bx) && isfinite(by) && bx >= 0.0 && by >= 0.0 && bx <= bw - 1.0 && by <= bh - 1.0;
-    }
-    valid_a[i] = va ? 1 : 0;
-    valid_b[i] = vb ? 1 : 0;
-    std::uint8_t* out_a = warped_a + static_cast<std::size_t>(i) * 3;
-    std::uint8_t* out_b = warped_b + static_cast<std::size_t>(i) * 3;
-    for (int c = 0; c < 3; ++c) { out_a[c] = 0; out_b[c] = 0; }
-    if (va) {
-        const int x0 = static_cast<int>(floor(ax)), y0 = static_cast<int>(floor(ay));
-        const int x1 = min(x0 + 1, aw - 1), y1 = min(y0 + 1, ah - 1);
-        const double dx = ax - x0, dy = ay - y0;
-        const std::uint8_t* p00 = src_a + (static_cast<std::size_t>(y0) * aw + x0) * 3;
-        const std::uint8_t* p10 = src_a + (static_cast<std::size_t>(y0) * aw + x1) * 3;
-        const std::uint8_t* p01 = src_a + (static_cast<std::size_t>(y1) * aw + x0) * 3;
-        const std::uint8_t* p11 = src_a + (static_cast<std::size_t>(y1) * aw + x1) * 3;
-        for (int c = 0; c < 3; ++c) {
-            const double top = (1.0 - dx) * p00[c] + dx * p10[c];
-            const double bottom = (1.0 - dx) * p01[c] + dx * p11[c];
-            out_a[c] = static_cast<std::uint8_t>(clampInt(static_cast<int>(round((1.0 - dy) * top + dy * bottom)), 0, 255));
-        }
-    }
-    if (vb) {
-        const int x0 = static_cast<int>(floor(bx)), y0 = static_cast<int>(floor(by));
-        const int x1 = min(x0 + 1, bw - 1), y1 = min(y0 + 1, bh - 1);
-        const double dx = bx - x0, dy = by - y0;
-        const std::uint8_t* p00 = src_b + (static_cast<std::size_t>(y0) * bw + x0) * 3;
-        const std::uint8_t* p10 = src_b + (static_cast<std::size_t>(y0) * bw + x1) * 3;
-        const std::uint8_t* p01 = src_b + (static_cast<std::size_t>(y1) * bw + x0) * 3;
-        const std::uint8_t* p11 = src_b + (static_cast<std::size_t>(y1) * bw + x1) * 3;
-        for (int c = 0; c < 3; ++c) {
-            const double top = (1.0 - dx) * p00[c] + dx * p10[c];
-            const double bottom = (1.0 - dx) * p01[c] + dx * p11[c];
-            out_b[c] = static_cast<std::uint8_t>(clampInt(static_cast<int>(round((1.0 - dy) * top + dy * bottom)), 0, 255));
-        }
-    }
-}
 
-__global__ void collectExposureRatiosKernel(const std::uint8_t* a, const std::uint8_t* b,
-                                            const std::uint8_t* valid_a, const std::uint8_t* valid_b,
-                                            int width, int height, float* ratios, int sample_w, int sample_h) {
-    const int s = blockIdx.x * blockDim.x + threadIdx.x;
-    if (s >= sample_w * sample_h) return;
-    const int x = 2 + (s % sample_w) * 6;
-    const int y = 2 + (s / sample_w) * 6;
-    if (x >= width || y >= height) { ratios[s] = CUDART_NAN_F; return; }
-    const int i = y * width + x;
-    if (!valid_a[i] || !valid_b[i]) { ratios[s] = CUDART_NAN_F; return; }
-    const std::uint8_t* pa = a + static_cast<std::size_t>(i) * 3;
-    const std::uint8_t* pb = b + static_cast<std::size_t>(i) * 3;
-    const float la = 0.299f * pa[0] + 0.587f * pa[1] + 0.114f * pa[2];
-    const float lb = 0.299f * pb[0] + 0.587f * pb[1] + 0.114f * pb[2];
-    const float colour_distance = (abs(static_cast<int>(pa[0]) - static_cast<int>(pb[0])) +
-                                   abs(static_cast<int>(pa[1]) - static_cast<int>(pb[1])) +
-                                   abs(static_cast<int>(pa[2]) - static_cast<int>(pb[2]))) / 3.0f;
-    if (la < 25.0f || la > 230.0f || lb < 25.0f || lb > 230.0f || colour_distance > 32.0f) {
-        ratios[s] = CUDART_NAN_F; return;
-    }
-    ratios[s] = la / fmaxf(lb, 1.0f);
-}
-
-__global__ void applyExposureGainKernel(std::uint8_t* image, const std::uint8_t* mask,
-                                        int count, float gain) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= count || !mask[i] || fabsf(gain - 1.0f) < 1e-4f) return;
-    std::uint8_t* p = image + static_cast<std::size_t>(i) * 3;
-    for (int c = 0; c < 3; ++c)
-        p[c] = static_cast<std::uint8_t>(clampInt(static_cast<int>(roundf(p[c] * gain)), 0, 255));
-}
-
-__global__ void seamGrayKernel(const std::uint8_t* image, float* gray, int count) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= count) return;
-    const std::uint8_t* p = image + static_cast<std::size_t>(i) * 3;
-    gray[i] = 0.299f * p[0] + 0.587f * p[1] + 0.114f * p[2];
-}
-
-__global__ void seamGradientFromGrayKernel(const float* gray, float* gx, float* gy,
-                                           int width, int height) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= width * height) return;
-    const int x = i % width, y = i / width;
-    if (x <= 0 || y <= 0 || x >= width - 1 || y >= height - 1) {
-        gx[i] = gy[i] = 0.0f;
-    } else {
-        gx[i] = 0.5f * (gray[i + 1] - gray[i - 1]);
-        gy[i] = 0.5f * (gray[i + width] - gray[i - width]);
-    }
-}
-
-__global__ void rowOverlapBoundsKernel(const std::uint8_t* va, const std::uint8_t* vb,
-                                       int width, int height, int* row_min, int* row_max) {
-    const int y = blockIdx.x * blockDim.x + threadIdx.x;
-    if (y >= height) return;
-    int lo = width, hi = -1;
-    for (int x = 0; x < width; ++x) {
-        const int i = y * width + x;
-        if (va[i] && vb[i]) { lo = min(lo, x); hi = max(hi, x); }
-    }
-    row_min[y] = lo;
-    row_max[y] = hi;
-}
-
-__global__ void seamEnergyKernel(const std::uint8_t* a, const std::uint8_t* b,
-                                 const std::uint8_t* va, const std::uint8_t* vb,
-                                 const float* gxa, const float* gya,
-                                 const float* gxb, const float* gyb,
-                                 const int* row_min, const int* row_max,
-                                 float* energy, int width, int height) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= width * height) return;
-    if (!va[i] || !vb[i]) { energy[i] = static_cast<float>(Config::seam_invalid_overlap_penalty); return; }
-    const int x = i % width, y = i / width;
-    const std::uint8_t* pa = a + static_cast<std::size_t>(i) * 3;
-    const std::uint8_t* pb = b + static_cast<std::size_t>(i) * 3;
-    const float colour = (abs(static_cast<int>(pa[0])-static_cast<int>(pb[0])) +
-                          abs(static_cast<int>(pa[1])-static_cast<int>(pb[1])) +
-                          abs(static_cast<int>(pa[2])-static_cast<int>(pb[2]))) / 3.0f;
-    const float grad_diff = fabsf(gxa[i] - gxb[i]) + fabsf(gya[i] - gyb[i]);
-    const float edge = fabsf(gxa[i]) + fabsf(gya[i]) + fabsf(gxb[i]) + fabsf(gyb[i]);
-    const int distance_to_edge = min(x - row_min[y], row_max[y] - x);
-    const float boundary = 8.0f / (distance_to_edge + 4.0f);
-    energy[i] = colour + 0.22f * grad_diff + 0.018f * edge + boundary;
-}
-
-__global__ void seamDynamicProgrammingKernel(const float* energy,
-                                              const int* row_min, const int* row_max,
-                                              int min_y, int max_y, int min_x, int roi_width,
-                                              double* cost_a, double* cost_b,
-                                              double* final_cost, signed char* backtrack,
-                                              int width) {
-    if (blockIdx.x != 0) return;
-    double* previous = cost_a;
-    double* current = cost_b;
-    for (int ry = 0; ry <= max_y - min_y; ++ry) {
-        const int y = min_y + ry;
-        const int row_l = row_min[y], row_r = row_max[y];
-        for (int rx = threadIdx.x; rx < roi_width; rx += blockDim.x) {
-            if (row_r < row_l) {
-                current[rx] = (ry == 0) ? CUDART_INF : previous[rx];
-                if (ry > 0) backtrack[static_cast<std::size_t>(ry) * roi_width + rx] = 0;
-                continue;
-            }
-            const int x = min_x + rx;
-            if (x < row_l || x > row_r) { current[rx] = CUDART_INF; continue; }
-            const double e = energy[y * width + x];
-            // V0 skips invalid overlap pixels entirely (their DP cost remains +inf).
-            // Do not treat the large energy sentinel as a valid path cost.
-            if (e >= static_cast<double>(Config::seam_invalid_overlap_penalty)) {
-                current[rx] = CUDART_INF;
-                if (ry > 0) backtrack[static_cast<std::size_t>(ry) * roi_width + rx] = 0;
-                continue;
-            }
-            if (ry == 0) { current[rx] = e; continue; }
-            double best = CUDART_INF;
-            int best_dx = 0;
-            for (int dx = -2; dx <= 2; ++dx) {
-                const int px = rx + dx;
-                if (px < 0 || px >= roi_width) continue;
-                const double candidate = previous[px] + 0.20 * abs(dx);
-                if (candidate < best) { best = candidate; best_dx = dx; }
-            }
-            current[rx] = isfinite(best) ? e + best : CUDART_INF;
-            backtrack[static_cast<std::size_t>(ry) * roi_width + rx] = static_cast<signed char>(best_dx);
-        }
-        __syncthreads();
-        double* swap = previous; previous = current; current = swap;
-        __syncthreads();
-    }
-    for (int rx = threadIdx.x; rx < roi_width; rx += blockDim.x) final_cost[rx] = previous[rx];
-}
-
-__global__ void seamBacktrackKernel(const double* final_cost, const signed char* backtrack,
-                                    int min_y, int max_y, int min_x, int roi_width,
-                                    int width, int height, int* seam) {
-    if (blockIdx.x != 0 || threadIdx.x != 0) return;
-    for (int y = 0; y < height; ++y) seam[y] = width / 2;
-    if (max_y < min_y || roi_width <= 0) return;
-    int end = 0;
-    for (int x = 1; x < roi_width; ++x)
-        if (final_cost[x] < final_cost[end]) end = x;
-    if (!isfinite(final_cost[end])) return;
-    int rx = end;
-    for (int ry = max_y - min_y; ry >= 0; --ry) {
-        seam[min_y + ry] = min_x + rx;
-        if (ry > 0) {
-            const int dx = backtrack[static_cast<std::size_t>(ry) * roi_width + rx];
-            rx = clampInt(rx + dx, 0, roi_width - 1);
-        }
-    }
-    for (int y = 0; y < min_y; ++y) seam[y] = seam[min_y];
-    for (int y = max_y + 1; y < height; ++y) seam[y] = seam[max_y];
-}
-
-__global__ void seamMedianKernel(const int* input, int* output, int height,
-                                 int min_y, int max_y) {
-    const int y = blockIdx.x * blockDim.x + threadIdx.x;
-    if (y >= height) return;
-    // Match V0: smooth only the interior rows of the valid overlap interval.
-    if (y < min_y + 2 || y > max_y - 2) { output[y] = input[y]; return; }
-    int v[5] = {input[y-2], input[y-1], input[y], input[y+1], input[y+2]};
-    for (int i = 0; i < 5; ++i)
-        for (int j = i + 1; j < 5; ++j)
-            if (v[j] < v[i]) { const int t = v[i]; v[i] = v[j]; v[j] = t; }
-    output[y] = v[2];
-}
-
-__global__ void composePanoramaKernel(const std::uint8_t* a, const std::uint8_t* b,
-                                      const std::uint8_t* va, const std::uint8_t* vb,
-                                      const int* seam, std::uint8_t* panorama,
-                                      int width, int height) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= width * height) return;
-    const int x = i % width, y = i / width;
-    const bool has_a = va[i] != 0, has_b = vb[i] != 0;
-    const std::uint8_t* src = nullptr;
-    if (has_b && (!has_a || x > seam[y])) src = b + static_cast<std::size_t>(i) * 3;
-    else if (has_a) src = a + static_cast<std::size_t>(i) * 3;
-    std::uint8_t* dst = panorama + static_cast<std::size_t>(i) * 3;
-    for (int c = 0; c < 3; ++c) dst[c] = src ? src[c] : 0;
-}
-
-__global__ void featherBlendPatchKernel(const std::uint8_t* a, const std::uint8_t* b,
-                                        const std::uint8_t* va, const std::uint8_t* vb,
-                                        const int* seam, std::uint8_t* patch,
-                                        int full_width, int patch_x, int patch_y,
-                                        int patch_width, int patch_height, int blend_radius) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= patch_width * patch_height) return;
-    const int x = patch_x + i % patch_width;
-    const int y = patch_y + i / patch_width;
-    const int full_index = y * full_width + x;
-    const bool has_a = va[full_index] != 0;
-    const bool has_b = vb[full_index] != 0;
-    const std::uint8_t* pa = has_a ? a + static_cast<std::size_t>(full_index) * 3 :
-                             (has_b ? b + static_cast<std::size_t>(full_index) * 3 : nullptr);
-    const std::uint8_t* pb = has_b ? b + static_cast<std::size_t>(full_index) * 3 :
-                             (has_a ? a + static_cast<std::size_t>(full_index) * 3 : nullptr);
-    float t = 0.0f;
-    if (has_a && has_b) {
-        const float safe_radius = static_cast<float>(max(1, blend_radius));
-        const float signed_distance = static_cast<float>(x - seam[y]);
-        t = fminf(1.0f, fmaxf(0.0f, 0.5f + signed_distance / (2.0f * safe_radius)));
-        t = t * t * (3.0f - 2.0f * t);
-    } else if (has_b) t = 1.0f;
-    std::uint8_t* dst = patch + static_cast<std::size_t>(i) * 3;
-    for (int c = 0; c < 3; ++c) {
-        const float av = pa ? static_cast<float>(pa[c]) : 0.0f;
-        const float bv = pb ? static_cast<float>(pb[c]) : av;
-        dst[c] = static_cast<std::uint8_t>(clampInt(static_cast<int>(roundf(av * (1.0f - t) + bv * t)), 0, 255));
-    }
-}
-
-__global__ void buildBlendPatchKernel(const std::uint8_t* a, const std::uint8_t* b,
-                                      const std::uint8_t* va, const std::uint8_t* vb,
-                                      const int* seam, float* base_a, float* base_b, float* mask,
-                                      int full_width, int patch_x, int patch_width, int height,
-                                      int blend_radius) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= patch_width * height) return;
-    const int x = patch_x + i % patch_width, y = i / patch_width;
-    const int full_i = y * full_width + x;
-    const bool has_a = va[full_i] != 0, has_b = vb[full_i] != 0;
-    const std::uint8_t* pa = has_a ? a + static_cast<std::size_t>(full_i) * 3 :
-                             (has_b ? b + static_cast<std::size_t>(full_i) * 3 : nullptr);
-    const std::uint8_t* pb = has_b ? b + static_cast<std::size_t>(full_i) * 3 :
-                             (has_a ? a + static_cast<std::size_t>(full_i) * 3 : nullptr);
-    for (int c = 0; c < 3; ++c) {
-        base_a[static_cast<std::size_t>(i) * 3 + c] = pa ? static_cast<float>(pa[c]) : 0.0f;
-        base_b[static_cast<std::size_t>(i) * 3 + c] = pb ? static_cast<float>(pb[c]) : 0.0f;
-    }
-    float t = 0.0f;
-    if (has_a && has_b) {
-        t = fminf(1.0f, fmaxf(0.0f, 0.5f + static_cast<float>(x - seam[y]) / (2.0f * blend_radius)));
-        t = t * t * (3.0f - 2.0f * t);
-    } else if (has_b) t = 1.0f;
-    mask[i] = t;
-}
-
-__global__ void gaussianDownsampleFloatHorizontalKernel(const float* src, float* temp,
-                                                        int width, int height, int channels) {
-    const int index = blockIdx.x * blockDim.x + threadIdx.x;
-    const int count = width * height * channels;
-    if (index >= count) return;
-    const int c = index % channels;
-    const int pixel = index / channels;
-    const int x = pixel % width, y = pixel / width;
-    const float k[5] = {1.0f/16.0f,4.0f/16.0f,6.0f/16.0f,4.0f/16.0f,1.0f/16.0f};
-    float sum = 0.0f;
-    for (int t = -2; t <= 2; ++t) {
-        const int xx = reflect101Device(x + t, width);
-        sum += k[t + 2] * src[(static_cast<std::size_t>(y) * width + xx) * channels + c];
-    }
-    temp[index] = sum;
-}
-
-__global__ void gaussianDownsampleFloatVerticalKernel(const float* temp, float* output,
-                                                      int width, int height, int out_w, int out_h,
-                                                      int channels) {
-    const int index = blockIdx.x * blockDim.x + threadIdx.x;
-    const int count = out_w * out_h * channels;
-    if (index >= count) return;
-    const int c = index % channels;
-    const int pixel = index / channels;
-    const int x = pixel % out_w, y = pixel / out_w;
-    const int sx = 2 * x, sy = 2 * y;
-    const float k[5] = {1.0f/16.0f,4.0f/16.0f,6.0f/16.0f,4.0f/16.0f,1.0f/16.0f};
-    float sum = 0.0f;
-    for (int t = -2; t <= 2; ++t) {
-        const int yy = reflect101Device(sy + t, height);
-        sum += k[t + 2] * temp[(static_cast<std::size_t>(yy) * width + sx) * channels + c];
-    }
-    output[index] = sum;
-}
-
-__global__ void upsampleFloatKernel(const float* src, float* dst,
-                                    int src_w, int src_h, int dst_w, int dst_h,
-                                    int channels) {
-    const int index = blockIdx.x * blockDim.x + threadIdx.x;
-    const int count = dst_w * dst_h * channels;
-    if (index >= count) return;
-    const int c = index % channels;
-    const int pixel = index / channels;
-    const int x = pixel % dst_w, y = pixel / dst_w;
-    const double sy = (y + 0.5) * static_cast<double>(src_h) / dst_h - 0.5;
-    const double sx = (x + 0.5) * static_cast<double>(src_w) / dst_w - 0.5;
-    const int y0u = static_cast<int>(floor(sy)), x0u = static_cast<int>(floor(sx));
-    const int y0 = clampInt(y0u, 0, src_h - 1), y1 = clampInt(y0u + 1, 0, src_h - 1);
-    const int x0 = clampInt(x0u, 0, src_w - 1), x1 = clampInt(x0u + 1, 0, src_w - 1);
-    const float fy = static_cast<float>(fmin(1.0, fmax(0.0, sy - y0u)));
-    const float fx = static_cast<float>(fmin(1.0, fmax(0.0, sx - x0u)));
-    const float p00 = src[(static_cast<std::size_t>(y0) * src_w + x0) * channels + c];
-    const float p10 = src[(static_cast<std::size_t>(y0) * src_w + x1) * channels + c];
-    const float p01 = src[(static_cast<std::size_t>(y1) * src_w + x0) * channels + c];
-    const float p11 = src[(static_cast<std::size_t>(y1) * src_w + x1) * channels + c];
-    const float top = p00 * (1.0f - fx) + p10 * fx;
-    const float bottom = p01 * (1.0f - fx) + p11 * fx;
-    dst[index] = top * (1.0f - fy) + bottom * fy;
-}
-
-__global__ void laplacianKernel(const float* gaussian, const float* upsampled,
-                                float* laplacian, int count) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < count) laplacian[i] = gaussian[i] - upsampled[i];
-}
-
-__global__ void blendCoarsestKernel(const float* ga, const float* gb, const float* mask,
-                                    float* output, int pixels) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= pixels * 3) return;
-    const int p = i / 3;
-    const float t = mask[p];
-    output[i] = ga[i] * (1.0f - t) + gb[i] * t;
-}
-
-__global__ void reconstructLevelKernel(const float* upsampled,
-                                       const float* lap_a, const float* lap_b,
-                                       const float* mask, float* output, int pixels) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= pixels * 3) return;
-    const int p = i / 3;
-    const float t = mask[p];
-    output[i] = upsampled[i] + lap_a[i] * (1.0f - t) + lap_b[i] * t;
-}
-
-__global__ void floatToRgbKernel(const float* src, std::uint8_t* dst, int count) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= count) return;
-    dst[i] = static_cast<std::uint8_t>(clampInt(static_cast<int>(roundf(src[i])), 0, 255));
-}
-
-__global__ void copyPatchKernel(const std::uint8_t* patch, std::uint8_t* panorama,
-                                int patch_x, int patch_width, int full_width, int height) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= patch_width * height * 3) return;
-    const int channel = i % 3;
-    const int pixel = i / 3;
-    const int x = pixel % patch_width, y = pixel / patch_width;
-    const std::size_t dst = (static_cast<std::size_t>(y) * full_width + patch_x + x) * 3 + channel;
-    panorama[dst] = patch[i];
-}
-
-struct DeviceBounds {
-    int min_x, min_y, max_x, max_y;
-    unsigned long long valid_count;
-};
-
-__global__ void initBoundsKernel(DeviceBounds* bounds, int width, int height) {
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
-        bounds->min_x = width; bounds->min_y = height;
-        bounds->max_x = -1; bounds->max_y = -1;
-        bounds->valid_count = 0;
-    }
-}
-
-__global__ void reduceBoundsKernel(const std::uint8_t* va, const std::uint8_t* vb,
-                                   DeviceBounds* bounds, int width, int height) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= width * height || (!va[i] && !vb[i])) return;
-    const int x = i % width, y = i / width;
-    atomicMin(&bounds->min_x, x); atomicMin(&bounds->min_y, y);
-    atomicMax(&bounds->max_x, x); atomicMax(&bounds->max_y, y);
-    atomicAdd(&bounds->valid_count, 1ULL);
-}
-
-__global__ void cropRgbKernel(const std::uint8_t* src, std::uint8_t* dst,
-                              int full_width, int x0, int y0,
-                              int crop_width, int crop_height) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= crop_width * crop_height * 3) return;
-    const int c = i % 3;
-    const int p = i / 3;
-    const int x = p % crop_width, y = p / crop_width;
-    dst[i] = src[(static_cast<std::size_t>(y0 + y) * full_width + x0 + x) * 3 + c];
-}
 
 // -----------------------------------------------------------------------------
-// Host helpers
+// Host-side helpers: image preparation, per-branch feature extraction and
+// small metadata operations needed to connect the device stages.
 // -----------------------------------------------------------------------------
+// Kiểm tra cấu trúc ảnh RGB và kích thước trước khi cấp phát/launch CUDA.
 void checkImage(const Image& image, const char* label) {
     if (image.empty()) throw std::invalid_argument(std::string(label) + " image is empty or malformed.");
 }
 
+// Tính working dimensions và chọn Area/Bilinear bằng cùng policy với CPU V0; chỉ xử lý metadata scalar ở host.
 void resizeGeometry(const Image& input, int working_dimension, int& out_w, int& out_h, bool& area) {
     const int source_max = std::max(input.width, input.height);
     if (source_max == working_dimension) { out_w = input.width; out_h = input.height; area = false; return; }
@@ -1575,6 +435,7 @@ void resizeGeometry(const Image& input, int working_dimension, int& out_w, int& 
     area = scale < 1.0 && reduction > 2.0 + 1e-9;
 }
 
+// Tạo Gaussian weights đã chuẩn hóa trên host; kernel chỉ đọc mảng weights từ device.
 std::vector<float> makeGaussianWeights(int width, int height, int& radius) {
     const RuntimeScaleConfig policy = makeRuntimeScaleConfig(width, height);
     const double sigma = policy.preprocess_sigma_px;
@@ -1590,6 +451,7 @@ std::vector<float> makeGaussianWeights(int width, int height, int& radius) {
     return weights;
 }
 
+// Cấp phát RGB working buffer, grayscale và intermediate cho hai lượt Gaussian separable.
 void allocatePreprocess(FeatureBranch& branch) {
     const int count = branch.working_width * branch.working_height;
     branch.d_gray.resize(static_cast<std::size_t>(count));
@@ -1603,6 +465,8 @@ void allocatePreprocess(FeatureBranch& branch) {
     branch.d_gaussian_weights.resize(branch.host_gaussian_weights.size());
 }
 
+// Enqueue grayscale and separable Gaussian preprocessing on the selected image stream.
+// Enqueue grayscale và Gaussian horizontal/vertical cho một ảnh trên stream A hoặc B.
 void enqueuePreprocess(FeatureBranch& branch, cudaStream_t stream) {
     const int count = branch.working_width * branch.working_height;
     int radius = 0;
@@ -1610,21 +474,14 @@ void enqueuePreprocess(FeatureBranch& branch, cudaStream_t stream) {
     radius = static_cast<int>(branch.host_gaussian_weights.size() / 2);
     STITCH_CUDA_CHECK(cudaMemcpyAsync(branch.d_gaussian_weights.data(), branch.pinned_gaussian_weights.data(),
         branch.pinned_gaussian_weights.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
-    rgbToGrayKernel<<<(count + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
-        branch.d_working_rgb.data(), branch.d_gray.data(), count);
-    STITCH_CUDA_CHECK_LAST_KERNEL();
-    gaussianHorizontalKernel<<<(count + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
-        branch.d_gray.data(), branch.d_preprocess_temp.data(), branch.working_width,
-        branch.working_height, branch.d_gaussian_weights.data(), radius);
-    STITCH_CUDA_CHECK_LAST_KERNEL();
-    gaussianVerticalKernel<<<(count + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
-        branch.d_preprocess_temp.data(), branch.d_preprocess_blurred.data(), branch.working_width,
-        branch.working_height, branch.d_gaussian_weights.data(), radius);
-    STITCH_CUDA_CHECK_LAST_KERNEL();
+    launchRgbToGrayKernel(branch.d_working_rgb.data(), branch.d_gray.data(), count, (count + kThreads - 1) / kThreads, kThreads, stream);
+    launchGaussianHorizontalKernel(branch.d_gray.data(), branch.d_preprocess_temp.data(), branch.working_width, branch.working_height, branch.d_gaussian_weights.data(), radius, (count + kThreads - 1) / kThreads, kThreads, stream);
+    launchGaussianVerticalKernel(branch.d_preprocess_temp.data(), branch.d_preprocess_blurred.data(), branch.working_width, branch.working_height, branch.d_gaussian_weights.data(), radius, (count + kThreads - 1) / kThreads, kThreads, stream);
     STITCH_CUDA_CHECK(cudaMemcpyAsync(branch.d_gray.data(), branch.d_preprocess_blurred.data(),
         static_cast<std::size_t>(count) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
 }
 
+// Host-side utility cập nhật tọa độ/scale của feature theo quy ước pixel-center trước khi đưa vào hình học native.
 void mapFeaturesToNative(std::vector<Feature>& features,
                          int native_width, int native_height,
                          int working_width, int working_height) {
@@ -1639,6 +496,8 @@ void mapFeaturesToNative(std::vector<Feature>& features,
     }
 }
 
+// Allocate keypoint/descriptor buffers and CUB temporary storage before descriptor launch.
+// Cấp phát keypoint, descriptor và scratch cho compact valid descriptors.
 void allocateDescriptorBuffers(FeatureBranch& branch) {
     const std::size_t count = branch.selected_keypoints.size();
     branch.feature_count = 0;
@@ -1659,18 +518,18 @@ void allocateDescriptorBuffers(FeatureBranch& branch) {
     }
 }
 
+// Upload this branch's selected keypoints and launch one descriptor computation per point.
+// Copy keypoint metadata lên GPU và enqueue kernel orientation + 128D descriptor + RootSIFT.
 void enqueueDescriptor(FeatureBranch& branch, cudaStream_t stream) {
     const std::size_t count = branch.selected_keypoints.size();
     branch.feature_count = 0;
     if (count == 0) return;
     STITCH_CUDA_CHECK(cudaMemcpyAsync(branch.d_keypoints.data(), branch.host_keypoints_for_upload.data(),
         count * sizeof(DeviceKeypoint), cudaMemcpyHostToDevice, stream));
-    describeKeypointsKernel<<<(static_cast<int>(count) + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
-        branch.d_gray.data(), branch.working_width, branch.working_height,
-        branch.d_keypoints.data(), static_cast<int>(count), branch.d_features.data());
-    STITCH_CUDA_CHECK_LAST_KERNEL();
+    launchDescribeKeypointsKernel(branch.d_gray.data(), branch.working_width, branch.working_height, branch.d_keypoints.data(), static_cast<int>(count), branch.d_features.data(), (static_cast<int>(count) + kThreads - 1) / kThreads, kThreads, stream);
 }
 
+// Dùng CUB DeviceSelect để loại descriptor invalid và giữ danh sách gọn trên device.
 void enqueueDescriptorCompaction(FeatureBranch& branch, cudaStream_t stream) {
     const int input_count = static_cast<int>(branch.selected_keypoints.size());
     if (input_count <= 0) return;
@@ -1679,6 +538,8 @@ void enqueueDescriptorCompaction(FeatureBranch& branch, cudaStream_t stream) {
         input_count, IsValidDeviceFeature{}, stream));
 }
 
+// Read descriptor metadata needed by CPU validation; descriptor arrays stay resident on the GPU.
+// Đồng bộ nhánh ảnh, lấy số feature compact và đưa metadata cần thống kê/điều phối về host.
 void retrieveDescriptors(FeatureBranch& branch, cudaStream_t stream) {
     const int input_count = static_cast<int>(branch.selected_keypoints.size());
     branch.host_features.clear();
@@ -1695,9 +556,7 @@ void retrieveDescriptors(FeatureBranch& branch, cudaStream_t stream) {
     const float sx = static_cast<float>(branch.native_width) / branch.working_width;
     const float sy = static_cast<float>(branch.native_height) / branch.working_height;
     const float scale_support = std::sqrt(sx * sy);
-    mapFeaturesToNativeKernel<<<(branch.feature_count + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
-        branch.d_compact_features.data(), branch.feature_count, sx, sy, scale_support);
-    STITCH_CUDA_CHECK_LAST_KERNEL();
+    launchMapFeaturesToNativeKernel(branch.d_compact_features.data(), branch.feature_count, sx, sy, scale_support, (branch.feature_count + kThreads - 1) / kThreads, kThreads, stream);
 
     // Copy compact features for host-side spatial splitting and RANSAC scheduling.
     // The descriptors remain resident on the GPU and Matching consumes them there.
@@ -1723,6 +582,8 @@ void retrieveDescriptors(FeatureBranch& branch, cudaStream_t stream) {
     }
 }
 
+// Run brute-force descriptor matching entirely on GPU and retrieve the compact match list.
+// Matching GPU: pairwise L2, nearest-two hai chiều và ratio/mutual filtering; sau đó lấy match hợp lệ về host cho split/RANSAC orchestration.
 std::vector<Match> gpuMatching(const FeatureBranch& branch_a,
                                const FeatureBranch& branch_b,
                                MatchingDiagnostics& diagnostics,
@@ -1743,18 +604,10 @@ std::vector<Match> gpuMatching(const FeatureBranch& branch_a,
     DeviceBuffer<DeviceMatch> d_matches(static_cast<std::size_t>(na));
     STITCH_CUDA_CHECK(cudaMemsetAsync(d_scale_rejected.data(), 0, sizeof(unsigned long long), stream));
     const int pair_blocks = static_cast<int>((pair_count + kThreads - 1) / kThreads);
-    pairwiseDistanceKernel<<<pair_blocks, kThreads, 0, stream>>>(
-        d_a, na, d_b, nb, d_distances.data(), d_scale_rejected.data());
-    STITCH_CUDA_CHECK_LAST_KERNEL();
-    nearestTwoKernel<<<(na + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
-        d_distances.data(), na, nb, d_forward.data(), 0);
-    STITCH_CUDA_CHECK_LAST_KERNEL();
-    nearestTwoKernel<<<(nb + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
-        d_distances.data(), na, nb, d_reverse.data(), 1);
-    STITCH_CUDA_CHECK_LAST_KERNEL();
-    ratioMutualKernel<<<(na + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
-        d_forward.data(), d_reverse.data(), d_matches.data(), na, nb);
-    STITCH_CUDA_CHECK_LAST_KERNEL();
+    launchPairwiseDistanceKernel(d_a, na, d_b, nb, d_distances.data(), d_scale_rejected.data(), pair_blocks, kThreads, stream);
+    launchNearestTwoKernel(d_distances.data(), na, nb, d_forward.data(), 0, (na + kThreads - 1) / kThreads, kThreads, stream);
+    launchNearestTwoKernel(d_distances.data(), na, nb, d_reverse.data(), 1, (nb + kThreads - 1) / kThreads, kThreads, stream);
+    launchRatioMutualKernel(d_forward.data(), d_reverse.data(), d_matches.data(), na, nb, (na + kThreads - 1) / kThreads, kThreads, stream);
     std::vector<DeviceMatch> candidate_matches(static_cast<std::size_t>(na));
     std::vector<DeviceNearest> forward_nearest(static_cast<std::size_t>(na));
     std::vector<DeviceNearest> reverse_nearest(static_cast<std::size_t>(nb));
@@ -1807,6 +660,7 @@ std::vector<Match> gpuMatching(const FeatureBranch& branch_a,
     return unique;
 }
 
+// Kiểm tra bốn điểm sample có phân bố không gian đủ rộng trong cả hai ảnh để tránh hypothesis suy biến.
 bool sampleHasSpatialSupportHost(const std::vector<DevicePoint>& points,
                                  const std::array<int, 4>& sample, bool source_b) {
     double global_min_x = std::numeric_limits<double>::infinity();
@@ -1845,6 +699,7 @@ bool sampleHasSpatialSupportHost(const std::vector<DevicePoint>& points,
     return max_twice_area >= 0.0008 * global_w * global_h;
 }
 
+// Host điều phối sample schedule/PROSAC và adaptive stopping; DLT hypothesis scoring, symmetric error và refit được thực hiện bằng CUDA kernels.
 bool gpuHomographyRansac(const std::vector<Feature>& features_a,
                          const std::vector<Feature>& features_b,
                          const std::vector<Match>& training_matches,
@@ -1916,9 +771,7 @@ bool gpuHomographyRansac(const std::vector<Feature>& features_a,
                                       cudaMemcpyHostToDevice, stream));
     STITCH_CUDA_CHECK(cudaMemcpyAsync(d_samples.data(), samples.data(), samples.size() * sizeof(DeviceSample),
                                       cudaMemcpyHostToDevice, stream));
-    fitAndScoreHypothesesKernel<<<(iterations + 63) / 64, 64, 0, stream>>>(
-        d_points.data(), point_count, d_samples.data(), iterations, threshold, d_results.data());
-    STITCH_CUDA_CHECK_LAST_KERNEL();
+    launchFitAndScoreHypothesesKernel(d_points.data(), point_count, d_samples.data(), iterations, threshold, d_results.data(), (iterations + 63) / 64, 64, stream);
     std::vector<DeviceHypothesis> host_results(samples.size());
     STITCH_CUDA_CHECK(cudaMemcpyAsync(host_results.data(), d_results.data(),
                                       host_results.size() * sizeof(DeviceHypothesis),
@@ -1972,9 +825,7 @@ bool gpuHomographyRansac(const std::vector<Feature>& features_a,
                          (d*h-e*g)*invdet,(b*g-a*h)*invdet,(a*e-b*d)*invdet};
         STITCH_CUDA_CHECK(cudaMemcpyAsync(d_inverse.data(), host_inverse.v.data(), 9 * sizeof(double),
                                           cudaMemcpyHostToDevice, stream));
-        classifyHomographyInliersKernel<<<(point_count + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
-            d_points.data(), point_count, d_h.data(), d_inverse.data(), threshold, d_flags.data());
-        STITCH_CUDA_CHECK_LAST_KERNEL();
+        launchClassifyHomographyInliersKernel(d_points.data(), point_count, d_h.data(), d_inverse.data(), threshold, d_flags.data(), (point_count + kThreads - 1) / kThreads, kThreads, stream);
         std::vector<int> flags(static_cast<std::size_t>(point_count));
         STITCH_CUDA_CHECK(cudaMemcpyAsync(flags.data(), d_flags.data(), flags.size() * sizeof(int),
                                           cudaMemcpyDeviceToHost, stream));
@@ -1983,10 +834,7 @@ bool gpuHomographyRansac(const std::vector<Feature>& features_a,
         for (int i2 = 0; i2 < point_count; ++i2) if (flags[static_cast<std::size_t>(i2)]) inlier_indices.push_back(i2);
         if (inlier_indices.size() < Config::min_inliers) break;
         d_inliers.copyFromHost(inlier_indices.data(), inlier_indices.size());
-        refitHomographyKernel<<<1, 1, 0, stream>>>(
-            d_points.data(), d_inliers.data(), static_cast<int>(inlier_indices.size()),
-            d_h.data(), d_success.data());
-        STITCH_CUDA_CHECK_LAST_KERNEL();
+        launchRefitHomographyKernel(d_points.data(), d_inliers.data(), static_cast<int>(inlier_indices.size()), d_h.data(), d_success.data(), 1, 1, stream);
         int success = 0;
         STITCH_CUDA_CHECK(cudaMemcpyAsync(&success, d_success.data(), sizeof(int), cudaMemcpyDeviceToHost, stream));
         STITCH_CUDA_CHECK(cudaMemcpyAsync(best_h, d_h.data(), sizeof(best_h), cudaMemcpyDeviceToHost, stream));
@@ -2007,9 +855,7 @@ bool gpuHomographyRansac(const std::vector<Feature>& features_a,
                      (d*h-e*g)*invdet,(b*g-a*h)*invdet,(a*e-b*d)*invdet};
     STITCH_CUDA_CHECK(cudaMemcpyAsync(d_h.data(), final_h.v.data(), 9 * sizeof(double), cudaMemcpyHostToDevice, stream));
     STITCH_CUDA_CHECK(cudaMemcpyAsync(d_inverse.data(), final_inverse.v.data(), 9 * sizeof(double), cudaMemcpyHostToDevice, stream));
-    classifyHomographyInliersKernel<<<(point_count + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
-        d_points.data(), point_count, d_h.data(), d_inverse.data(), threshold, d_flags.data());
-    STITCH_CUDA_CHECK_LAST_KERNEL();
+    launchClassifyHomographyInliersKernel(d_points.data(), point_count, d_h.data(), d_inverse.data(), threshold, d_flags.data(), (point_count + kThreads - 1) / kThreads, kThreads, stream);
     std::vector<int> final_flags(static_cast<std::size_t>(point_count));
     STITCH_CUDA_CHECK(cudaMemcpyAsync(final_flags.data(), d_flags.data(), final_flags.size() * sizeof(int),
                                       cudaMemcpyDeviceToHost, stream));
@@ -2038,6 +884,7 @@ bool gpuHomographyRansac(const std::vector<Feature>& features_a,
     return true;
 }
 
+// Nghịch đảo Homography 3x3 ở host cho bước dựng inverse warp/canvas; không phải xử lý ảnh theo pixel.
 bool invert3x3Host(const Mat3& m, Mat3& inverse) {
     const double a=m(0,0), b=m(0,1), c=m(0,2), d=m(1,0), e=m(1,1), f=m(1,2), g=m(2,0), h=m(2,1), i=m(2,2);
     const double det=a*(e*i-f*h)-b*(d*i-f*g)+c*(d*h-e*g);
@@ -2049,12 +896,14 @@ bool invert3x3Host(const Mat3& m, Mat3& inverse) {
     return true;
 }
 
+// Nhân hai ma trận 3x3 ở host để kết hợp transform hình học của canvas.
 Mat3 multiply3Host(const Mat3& a, const Mat3& b) {
     Mat3 c; c.v.fill(0.0);
     for (int r=0;r<3;++r) for (int k=0;k<3;++k) for (int col=0;col<3;++col) c(r,col)+=a(r,k)*b(k,col);
     return c;
 }
 
+// Chiếu bốn góc ảnh để tính bounding canvas và translation; đây là metadata scalar trước inverse warp.
 void computeCanvas(const Image& a, const Image& b, const Mat3& b_to_a,
                    int& canvas_w, int& canvas_h, Mat3& canvas_to_a, Mat3& canvas_to_b) {
     const std::array<std::array<double,2>,4> corners{{
@@ -2084,19 +933,18 @@ void computeCanvas(const Image& a, const Image& b, const Mat3& b_to_a,
         throw std::runtime_error("Cannot invert image-to-canvas Homography.");
 }
 
+// Tạo một Gaussian pyramid level trên device bằng hai kernel separable rồi downsample.
 void gaussianDownsampleDevice(const float* src, int width, int height, int channels,
                               DeviceBuffer<float>& temp, DeviceBuffer<float>& output,
                               int out_w, int out_h, cudaStream_t stream) {
     const int in_count = width * height * channels;
-    gaussianDownsampleFloatHorizontalKernel<<<(in_count+kThreads-1)/kThreads,kThreads,0,stream>>>(
-        src,temp.data(),width,height,channels);
-    STITCH_CUDA_CHECK_LAST_KERNEL();
+    launchGaussianDownsampleFloatHorizontalKernel(src, temp.data(), width, height, channels, (in_count+kThreads-1)/kThreads, kThreads, stream);
     const int out_count = out_w * out_h * channels;
-    gaussianDownsampleFloatVerticalKernel<<<(out_count+kThreads-1)/kThreads,kThreads,0,stream>>>(
-        temp.data(),output.data(),width,height,out_w,out_h,channels);
-    STITCH_CUDA_CHECK_LAST_KERNEL();
+    launchGaussianDownsampleFloatVerticalKernel(temp.data(), output.data(), width, height, out_w, out_h, channels, (out_count+kThreads-1)/kThreads, kThreads, stream);
 }
 
+// Execute inverse warp, exposure, seam, multi-band reconstruction and crop for the final canvas.
+// Stage rendering: inverse warp hai ảnh, exposure, DP seam, ownership, Multi-band blending, crop và copy panorama cuối về host.
 Image gpuWarpBlend(const Image& image_a, const Image& image_b, const Mat3& homography,
                    const DeviceBuffer<std::uint8_t>& d_input_a,
                    const DeviceBuffer<std::uint8_t>& d_input_b,
@@ -2116,11 +964,7 @@ Image gpuWarpBlend(const Image& image_a, const Image& image_b, const Mat3& homog
     DeviceBuffer<double> d_canvas_to_a(9), d_canvas_to_b(9);
     STITCH_CUDA_CHECK(cudaMemcpyAsync(d_canvas_to_a.data(),canvas_to_a.v.data(),9*sizeof(double),cudaMemcpyHostToDevice,stream));
     STITCH_CUDA_CHECK(cudaMemcpyAsync(d_canvas_to_b.data(),canvas_to_b.v.data(),9*sizeof(double),cudaMemcpyHostToDevice,stream));
-    inverseWarpKernel<<<(pixels+kThreads-1)/kThreads,kThreads,0,stream>>>(
-        d_input_a.data(),image_a.width,image_a.height,d_input_b.data(),image_b.width,image_b.height,
-        d_warp_a.data(),d_warp_b.data(),d_valid_a.data(),d_valid_b.data(),canvas_w,canvas_h,
-        d_canvas_to_a.data(),d_canvas_to_b.data());
-    STITCH_CUDA_CHECK_LAST_KERNEL();
+    launchInverseWarpKernel(d_input_a.data(), image_a.width, image_a.height, d_input_b.data(), image_b.width, image_b.height, d_warp_a.data(), d_warp_b.data(), d_valid_a.data(), d_valid_b.data(), canvas_w, canvas_h, d_canvas_to_a.data(), d_canvas_to_b.data(), (pixels+kThreads-1)/kThreads, kThreads, stream);
 
     float exposure_gain = 1.0f;
     if (options.exposure_compensation) {
@@ -2129,10 +973,7 @@ Image gpuWarpBlend(const Image& image_a, const Image& image_b, const Mat3& homog
         const int sample_count = sample_w * sample_h;
         if (sample_count > 0) {
             DeviceBuffer<float> d_ratios(static_cast<std::size_t>(sample_count));
-            collectExposureRatiosKernel<<<(sample_count+kThreads-1)/kThreads,kThreads,0,stream>>>(
-                d_warp_a.data(),d_warp_b.data(),d_valid_a.data(),d_valid_b.data(),
-                canvas_w,canvas_h,d_ratios.data(),sample_w,sample_h);
-            STITCH_CUDA_CHECK_LAST_KERNEL();
+            launchCollectExposureRatiosKernel(d_warp_a.data(), d_warp_b.data(), d_valid_a.data(), d_valid_b.data(), canvas_w, canvas_h, d_ratios.data(), sample_w, sample_h, (sample_count+kThreads-1)/kThreads, kThreads, stream);
             std::vector<float> ratios(static_cast<std::size_t>(sample_count));
             STITCH_CUDA_CHECK(cudaMemcpyAsync(ratios.data(),d_ratios.data(),ratios.size()*sizeof(float),cudaMemcpyDeviceToHost,stream));
             STITCH_CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -2142,9 +983,7 @@ Image gpuWarpBlend(const Image& image_a, const Image& image_b, const Mat3& homog
                 std::nth_element(ratios.begin(),middle,ratios.end());
                 exposure_gain=std::clamp(*middle,0.97f,1.03f);
             }
-            applyExposureGainKernel<<<(pixels+kThreads-1)/kThreads,kThreads,0,stream>>>(
-                d_warp_b.data(),d_valid_b.data(),pixels,exposure_gain);
-            STITCH_CUDA_CHECK_LAST_KERNEL();
+            launchApplyExposureGainKernel(d_warp_b.data(), d_valid_b.data(), pixels, exposure_gain, (pixels+kThreads-1)/kThreads, kThreads, stream);
         }
     }
 
@@ -2158,19 +997,13 @@ Image gpuWarpBlend(const Image& image_a, const Image& image_b, const Mat3& homog
         DeviceBuffer<int> d_row_min(static_cast<std::size_t>(canvas_h)),d_row_max(static_cast<std::size_t>(canvas_h));
         DeviceBuffer<float> d_energy(static_cast<std::size_t>(pixels));
         const int blocks=(pixels+kThreads-1)/kThreads;
-        seamGrayKernel<<<blocks,kThreads,0,stream>>>(d_warp_a.data(),d_gray_a.data(),pixels);
-        STITCH_CUDA_CHECK_LAST_KERNEL();
-        seamGrayKernel<<<blocks,kThreads,0,stream>>>(d_warp_b.data(),d_gray_b.data(),pixels);
-        STITCH_CUDA_CHECK_LAST_KERNEL();
-        // Separate launches provide the global dependency barrier between gray
+        launchSeamGrayKernel(d_warp_a.data(), d_gray_a.data(), pixels, blocks, kThreads, stream);
+        launchSeamGrayKernel(d_warp_b.data(), d_gray_b.data(), pixels, blocks, kThreads, stream);
+        // Separate launchEs provide the global dependency barrier between gray
         // production and gradient sampling. A single kernel would race across blocks.
-        seamGradientFromGrayKernel<<<blocks,kThreads,0,stream>>>(d_gray_a.data(),d_gxa.data(),d_gya.data(),canvas_w,canvas_h);
-        STITCH_CUDA_CHECK_LAST_KERNEL();
-        seamGradientFromGrayKernel<<<blocks,kThreads,0,stream>>>(d_gray_b.data(),d_gxb.data(),d_gyb.data(),canvas_w,canvas_h);
-        STITCH_CUDA_CHECK_LAST_KERNEL();
-        rowOverlapBoundsKernel<<<(canvas_h+kThreads-1)/kThreads,kThreads,0,stream>>>(
-            d_valid_a.data(),d_valid_b.data(),canvas_w,canvas_h,d_row_min.data(),d_row_max.data());
-        STITCH_CUDA_CHECK_LAST_KERNEL();
+        launchSeamGradientFromGrayKernel(d_gray_a.data(), d_gxa.data(), d_gya.data(), canvas_w, canvas_h, blocks, kThreads, stream);
+        launchSeamGradientFromGrayKernel(d_gray_b.data(), d_gxb.data(), d_gyb.data(), canvas_w, canvas_h, blocks, kThreads, stream);
+        launchRowOverlapBoundsKernel(d_valid_a.data(), d_valid_b.data(), canvas_w, canvas_h, d_row_min.data(), d_row_max.data(), (canvas_h+kThreads-1)/kThreads, kThreads, stream);
         std::vector<int> row_min(static_cast<std::size_t>(canvas_h)),row_max(static_cast<std::size_t>(canvas_h));
         STITCH_CUDA_CHECK(cudaMemcpyAsync(row_min.data(),d_row_min.data(),row_min.size()*sizeof(int),cudaMemcpyDeviceToHost,stream));
         STITCH_CUDA_CHECK(cudaMemcpyAsync(row_max.data(),d_row_max.data(),row_max.size()*sizeof(int),cudaMemcpyDeviceToHost,stream));
@@ -2182,24 +1015,14 @@ Image gpuWarpBlend(const Image& image_a, const Image& image_b, const Mat3& homog
             min_y=std::min(min_y,y); max_y=std::max(max_y,y);
         }
         if(max_x>=min_x && max_y-min_y>=8) {
-            seamEnergyKernel<<<blocks,kThreads,0,stream>>>(
-                d_warp_a.data(),d_warp_b.data(),d_valid_a.data(),d_valid_b.data(),
-                d_gxa.data(),d_gya.data(),d_gxb.data(),d_gyb.data(),
-                d_row_min.data(),d_row_max.data(),d_energy.data(),canvas_w,canvas_h);
-            STITCH_CUDA_CHECK_LAST_KERNEL();
+            launchSeamEnergyKernel(d_warp_a.data(), d_warp_b.data(), d_valid_a.data(), d_valid_b.data(), d_gxa.data(), d_gya.data(), d_gxb.data(), d_gyb.data(), d_row_min.data(), d_row_max.data(), d_energy.data(), canvas_w, canvas_h, blocks, kThreads, stream);
             const int roi_w=max_x-min_x+1, roi_h=max_y-min_y+1;
             DeviceBuffer<double> d_cost_a(static_cast<std::size_t>(roi_w)),d_cost_b(static_cast<std::size_t>(roi_w)),d_final(static_cast<std::size_t>(roi_w));
             DeviceBuffer<signed char> d_back(static_cast<std::size_t>(roi_w)*roi_h);
-            seamDynamicProgrammingKernel<<<1,256,0,stream>>>(d_energy.data(),d_row_min.data(),d_row_max.data(),
-                min_y,max_y,min_x,roi_w,d_cost_a.data(),d_cost_b.data(),d_final.data(),d_back.data(),canvas_w);
-            STITCH_CUDA_CHECK_LAST_KERNEL();
+            launchSeamDynamicProgrammingKernel(d_energy.data(), d_row_min.data(), d_row_max.data(), min_y, max_y, min_x, roi_w, d_cost_a.data(), d_cost_b.data(), d_final.data(), d_back.data(), canvas_w, 1, 256, stream);
             DeviceBuffer<int> d_seam_raw(static_cast<std::size_t>(canvas_h));
-            seamBacktrackKernel<<<1,1,0,stream>>>(d_final.data(),d_back.data(),min_y,max_y,min_x,roi_w,
-                canvas_w,canvas_h,d_seam_raw.data());
-            STITCH_CUDA_CHECK_LAST_KERNEL();
-            seamMedianKernel<<<(canvas_h+kThreads-1)/kThreads,kThreads,0,stream>>>(
-                d_seam_raw.data(),d_seam.data(),canvas_h,min_y,max_y);
-            STITCH_CUDA_CHECK_LAST_KERNEL();
+            launchSeamBacktrackKernel(d_final.data(), d_back.data(), min_y, max_y, min_x, roi_w, canvas_w, canvas_h, d_seam_raw.data(), 1, 1, stream);
+            launchSeamMedianKernel(d_seam_raw.data(), d_seam.data(), canvas_h, min_y, max_y, (canvas_h+kThreads-1)/kThreads, kThreads, stream);
         } else {
             // V0's DP fallback for missing/short overlap is the canvas midpoint
             // for every row (distinct from the explicit overwrite-seam ablation).
@@ -2209,9 +1032,7 @@ Image gpuWarpBlend(const Image& image_a, const Image& image_b, const Mat3& homog
     } else {
         // CPU-compatible overwrite midpoint seam when the ablation flag is disabled.
         DeviceBuffer<int> d_row_min(static_cast<std::size_t>(canvas_h)),d_row_max(static_cast<std::size_t>(canvas_h));
-        rowOverlapBoundsKernel<<<(canvas_h+kThreads-1)/kThreads,kThreads,0,stream>>>(
-            d_valid_a.data(),d_valid_b.data(),canvas_w,canvas_h,d_row_min.data(),d_row_max.data());
-        STITCH_CUDA_CHECK_LAST_KERNEL();
+        launchRowOverlapBoundsKernel(d_valid_a.data(), d_valid_b.data(), canvas_w, canvas_h, d_row_min.data(), d_row_max.data(), (canvas_h+kThreads-1)/kThreads, kThreads, stream);
         std::vector<int> row_min(static_cast<std::size_t>(canvas_h)),row_max(static_cast<std::size_t>(canvas_h));
         STITCH_CUDA_CHECK(cudaMemcpyAsync(row_min.data(),d_row_min.data(),row_min.size()*sizeof(int),cudaMemcpyDeviceToHost,stream));
         STITCH_CUDA_CHECK(cudaMemcpyAsync(row_max.data(),d_row_max.data(),row_max.size()*sizeof(int),cudaMemcpyDeviceToHost,stream));
@@ -2223,9 +1044,7 @@ Image gpuWarpBlend(const Image& image_a, const Image& image_b, const Mat3& homog
     }
 
     DeviceBuffer<std::uint8_t> d_panorama(bytes_rgb);
-    composePanoramaKernel<<<(pixels+kThreads-1)/kThreads,kThreads,0,stream>>>(
-        d_warp_a.data(),d_warp_b.data(),d_valid_a.data(),d_valid_b.data(),d_seam.data(),d_panorama.data(),canvas_w,canvas_h);
-    STITCH_CUDA_CHECK_LAST_KERNEL();
+    launchComposePanoramaKernel(d_warp_a.data(), d_warp_b.data(), d_valid_a.data(), d_valid_b.data(), d_seam.data(), d_panorama.data(), canvas_w, canvas_h, (pixels+kThreads-1)/kThreads, kThreads, stream);
 
     const RuntimeScaleConfig blend_policy = makeRuntimeScaleConfig(
         std::max(image_a.width,image_b.width),std::max(image_a.height,image_b.height));
@@ -2253,10 +1072,7 @@ Image gpuWarpBlend(const Image& image_a, const Image& image_b, const Mat3& homog
         ga.emplace_back(static_cast<std::size_t>(patch_w)*canvas_h*3);
         gb.emplace_back(static_cast<std::size_t>(patch_w)*canvas_h*3);
         gm.emplace_back(static_cast<std::size_t>(patch_w)*canvas_h);
-        buildBlendPatchKernel<<<(patch_w*canvas_h+kThreads-1)/kThreads,kThreads,0,stream>>>(
-            d_warp_a.data(),d_warp_b.data(),d_valid_a.data(),d_valid_b.data(),d_seam.data(),
-            ga[0].data(),gb[0].data(),gm[0].data(),canvas_w,patch_x0,patch_w,canvas_h,blend_radius);
-        STITCH_CUDA_CHECK_LAST_KERNEL();
+        launchBuildBlendPatchKernel(d_warp_a.data(), d_warp_b.data(), d_valid_a.data(), d_valid_b.data(), d_seam.data(), ga[0].data(), gb[0].data(), gm[0].data(), canvas_w, patch_x0, patch_w, canvas_h, blend_radius, (patch_w*canvas_h+kThreads-1)/kThreads, kThreads, stream);
         for(int l=0;l<actual_levels;++l) {
             const int w=widths[static_cast<std::size_t>(l)],h=heights[static_cast<std::size_t>(l)];
             const int nw=widths[static_cast<std::size_t>(l+1)],nh=heights[static_cast<std::size_t>(l+1)];
@@ -2278,65 +1094,38 @@ Image gpuWarpBlend(const Image& image_a, const Image& image_b, const Mat3& homog
             lap_a.emplace_back(static_cast<std::size_t>(w)*h*3);
             lap_b.emplace_back(static_cast<std::size_t>(w)*h*3);
             const int count=w*h*3;
-            upsampleFloatKernel<<<(count+kThreads-1)/kThreads,kThreads,0,stream>>>(
-                ga[static_cast<std::size_t>(l+1)].data(),up_a.back().data(),nw,nh,w,h,3);
-            STITCH_CUDA_CHECK_LAST_KERNEL();
-            upsampleFloatKernel<<<(count+kThreads-1)/kThreads,kThreads,0,stream>>>(
-                gb[static_cast<std::size_t>(l+1)].data(),up_b.back().data(),nw,nh,w,h,3);
-            STITCH_CUDA_CHECK_LAST_KERNEL();
-            laplacianKernel<<<(count+kThreads-1)/kThreads,kThreads,0,stream>>>(
-                ga[static_cast<std::size_t>(l)].data(),up_a.back().data(),lap_a.back().data(),count);
-            STITCH_CUDA_CHECK_LAST_KERNEL();
-            laplacianKernel<<<(count+kThreads-1)/kThreads,kThreads,0,stream>>>(
-                gb[static_cast<std::size_t>(l)].data(),up_b.back().data(),lap_b.back().data(),count);
-            STITCH_CUDA_CHECK_LAST_KERNEL();
+            launchUpsampleFloatKernel(ga[static_cast<std::size_t>(l+1)].data(), up_a.back().data(), nw, nh, w, h, 3, (count+kThreads-1)/kThreads, kThreads, stream);
+            launchUpsampleFloatKernel(gb[static_cast<std::size_t>(l+1)].data(), up_b.back().data(), nw, nh, w, h, 3, (count+kThreads-1)/kThreads, kThreads, stream);
+            launchLaplacianKernel(ga[static_cast<std::size_t>(l)].data(), up_a.back().data(), lap_a.back().data(), count, (count+kThreads-1)/kThreads, kThreads, stream);
+            launchLaplacianKernel(gb[static_cast<std::size_t>(l)].data(), up_b.back().data(), lap_b.back().data(), count, (count+kThreads-1)/kThreads, kThreads, stream);
         }
         DeviceBuffer<float> current(static_cast<std::size_t>(widths.back())*heights.back()*3);
         int coarse_pixels=widths.back()*heights.back();
-        blendCoarsestKernel<<<(coarse_pixels*3+kThreads-1)/kThreads,kThreads,0,stream>>>(
-            ga.back().data(),gb.back().data(),gm.back().data(),current.data(),coarse_pixels);
-        STITCH_CUDA_CHECK_LAST_KERNEL();
+        launchBlendCoarsestKernel(ga.back().data(), gb.back().data(), gm.back().data(), current.data(), coarse_pixels, (coarse_pixels*3+kThreads-1)/kThreads, kThreads, stream);
         for(int l=actual_levels-1;l>=0;--l) {
             const int w=widths[static_cast<std::size_t>(l)],h=heights[static_cast<std::size_t>(l)];
             const int count=w*h*3;
             DeviceBuffer<float> up(static_cast<std::size_t>(count));
-            upsampleFloatKernel<<<(count+kThreads-1)/kThreads,kThreads,0,stream>>>(
-                current.data(),up.data(),widths[static_cast<std::size_t>(l+1)],
-                heights[static_cast<std::size_t>(l+1)],w,h,3);
-            STITCH_CUDA_CHECK_LAST_KERNEL();
+            launchUpsampleFloatKernel(current.data(), up.data(), widths[static_cast<std::size_t>(l+1)], heights[static_cast<std::size_t>(l+1)], w, h, 3, (count+kThreads-1)/kThreads, kThreads, stream);
             DeviceBuffer<float> reconstructed(static_cast<std::size_t>(count));
-            reconstructLevelKernel<<<(count+kThreads-1)/kThreads,kThreads,0,stream>>>(
-                up.data(),lap_a[static_cast<std::size_t>(l)].data(),lap_b[static_cast<std::size_t>(l)].data(),
-                gm[static_cast<std::size_t>(l)].data(),reconstructed.data(),w*h);
-            STITCH_CUDA_CHECK_LAST_KERNEL();
+            launchReconstructLevelKernel(up.data(), lap_a[static_cast<std::size_t>(l)].data(), lap_b[static_cast<std::size_t>(l)].data(), gm[static_cast<std::size_t>(l)].data(), reconstructed.data(), w*h, (count+kThreads-1)/kThreads, kThreads, stream);
             current=std::move(reconstructed);
         }
         DeviceBuffer<std::uint8_t> d_patch(static_cast<std::size_t>(patch_w)*canvas_h*3);
         const int patch_count=patch_w*canvas_h*3;
-        floatToRgbKernel<<<(patch_count+kThreads-1)/kThreads,kThreads,0,stream>>>(current.data(),d_patch.data(),patch_count);
-        STITCH_CUDA_CHECK_LAST_KERNEL();
-        copyPatchKernel<<<(patch_count+kThreads-1)/kThreads,kThreads,0,stream>>>(
-            d_patch.data(),d_panorama.data(),patch_x0,patch_w,canvas_w,canvas_h);
-        STITCH_CUDA_CHECK_LAST_KERNEL();
+        launchFloatToRgbKernel(current.data(), d_patch.data(), patch_count, (patch_count+kThreads-1)/kThreads, kThreads, stream);
+        launchCopyPatchKernel(d_patch.data(), d_panorama.data(), patch_x0, patch_w, canvas_w, canvas_h, (patch_count+kThreads-1)/kThreads, kThreads, stream);
     } else if (!options.multi_band_blending && seam_max>=seam_min && patch_w>0) {
         // Match the CPU V0 multiband-ablation fallback: smooth RGB feathering.
         DeviceBuffer<std::uint8_t> d_feather_patch(static_cast<std::size_t>(patch_w)*canvas_h*3);
         const int feather_pixels = patch_w * canvas_h;
-        featherBlendPatchKernel<<<(feather_pixels+kThreads-1)/kThreads,kThreads,0,stream>>>(
-            d_warp_a.data(),d_warp_b.data(),d_valid_a.data(),d_valid_b.data(),d_seam.data(),
-            d_feather_patch.data(),canvas_w,patch_x0,0,patch_w,canvas_h,blend_radius);
-        STITCH_CUDA_CHECK_LAST_KERNEL();
-        copyPatchKernel<<<(feather_pixels*3+kThreads-1)/kThreads,kThreads,0,stream>>>(
-            d_feather_patch.data(),d_panorama.data(),patch_x0,patch_w,canvas_w,canvas_h);
-        STITCH_CUDA_CHECK_LAST_KERNEL();
+        launchFeatherBlendPatchKernel(d_warp_a.data(), d_warp_b.data(), d_valid_a.data(), d_valid_b.data(), d_seam.data(), d_feather_patch.data(), canvas_w, patch_x0, 0, patch_w, canvas_h, blend_radius, (feather_pixels+kThreads-1)/kThreads, kThreads, stream);
+        launchCopyPatchKernel(d_feather_patch.data(), d_panorama.data(), patch_x0, patch_w, canvas_w, canvas_h, (feather_pixels*3+kThreads-1)/kThreads, kThreads, stream);
     }
 
     DeviceBuffer<DeviceBounds> d_bounds(1);
-    initBoundsKernel<<<1,1,0,stream>>>(d_bounds.data(),canvas_w,canvas_h);
-    STITCH_CUDA_CHECK_LAST_KERNEL();
-    reduceBoundsKernel<<<(pixels+kThreads-1)/kThreads,kThreads,0,stream>>>(
-        d_valid_a.data(),d_valid_b.data(),d_bounds.data(),canvas_w,canvas_h);
-    STITCH_CUDA_CHECK_LAST_KERNEL();
+    launchInitBoundsKernel(d_bounds.data(), canvas_w, canvas_h, 1, 1, stream);
+    launchReduceBoundsKernel(d_valid_a.data(), d_valid_b.data(), d_bounds.data(), canvas_w, canvas_h, (pixels+kThreads-1)/kThreads, kThreads, stream);
     DeviceBounds bounds{};
     STITCH_CUDA_CHECK(cudaMemcpyAsync(&bounds,d_bounds.data(),sizeof(bounds),cudaMemcpyDeviceToHost,stream));
     STITCH_CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -2346,9 +1135,7 @@ Image gpuWarpBlend(const Image& image_a, const Image& image_b, const Mat3& homog
     const int crop_w=bounds.max_x-bounds.min_x+1,crop_h=bounds.max_y-bounds.min_y+1;
     DeviceBuffer<std::uint8_t> d_cropped(static_cast<std::size_t>(crop_w)*crop_h*3);
     const int crop_count=crop_w*crop_h*3;
-    cropRgbKernel<<<(crop_count+kThreads-1)/kThreads,kThreads,0,stream>>>(
-        d_panorama.data(),d_cropped.data(),canvas_w,bounds.min_x,bounds.min_y,crop_w,crop_h);
-    STITCH_CUDA_CHECK_LAST_KERNEL();
+    launchCropRgbKernel(d_panorama.data(), d_cropped.data(), canvas_w, bounds.min_x, bounds.min_y, crop_w, crop_h, (crop_count+kThreads-1)/kThreads, kThreads, stream);
     Image output; output.width=crop_w; output.height=crop_h; output.pixels.resize(static_cast<std::size_t>(crop_count));
     PinnedHostBuffer<std::uint8_t> pinned_output(static_cast<std::size_t>(crop_count));
     EventPair output_copy_event;
@@ -2373,6 +1160,8 @@ Image gpuWarpBlend(const Image& image_a, const Image& image_b, const Mat3& homog
 
 } // namespace
 
+// Full V1 entry point: overlap A/B streams through feature extraction, then join for shared stages.
+// Entry point V1: tạo hai stream độc lập A/B, chạy feature branches song song, join trước Matching rồi thực hiện geometry/render trên control stream.
 PipelineResult runPipelineCuda(const Image& image_a, const Image& image_b,
                                int working_dimension, int holdout_offset,
                                const RenderOptions& render_options) {
@@ -2404,7 +1193,7 @@ PipelineResult runPipelineCuda(const Image& image_a, const Image& image_b,
     EventPair detect_a,detect_b,describe_a,describe_b;
     // Allocate all resources for both independent image branches before queuing
     // work. Legacy cudaMalloc can synchronize the device, so allocating B after
-    // launching A kernels would undermine the intended stream overlap.
+    // launchIng A kernels would undermine the intended stream overlap.
     branch_a.native_width=image_a.width; branch_a.native_height=image_a.height;
     branch_b.native_width=image_b.width; branch_b.native_height=image_b.height;
     branch_a.d_native_rgb.resize(image_a.pixels.size());
@@ -2437,9 +1226,7 @@ PipelineResult runPipelineCuda(const Image& image_a, const Image& image_b,
             STITCH_CUDA_CHECK(cudaMemcpyAsync(branch.d_working_rgb.data(),branch.d_native_rgb.data(),bytes,cudaMemcpyDeviceToDevice,s));
         else {
             const int n=branch.working_width*branch.working_height;
-            resizeRgbKernel<<<(n+kThreads-1)/kThreads,kThreads,0,s>>>(branch.d_native_rgb.data(),src.width,src.height,
-                branch.d_working_rgb.data(),branch.working_width,branch.working_height,area?1:0);
-            STITCH_CUDA_CHECK_LAST_KERNEL();
+            launchResizeRgbKernel(branch.d_native_rgb.data(), src.width, src.height, branch.d_working_rgb.data(), branch.working_width, branch.working_height, area?1:0, (n+kThreads-1)/kThreads, kThreads, s);
         }
     };
     enqueue_resize(branch_a,image_a,area_a,stream_a.value);

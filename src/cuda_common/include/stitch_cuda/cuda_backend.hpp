@@ -19,20 +19,8 @@ struct DeviceInfo {
     int runtime_version = 0;
 };
 
-struct SmokeTestResult {
-    DeviceInfo device;
-    bool passed = false;
-    std::size_t elements_checked = 0;
-    double output_sum = 0.0;
-    float kernel_time_ms = 0.0f;
-    std::string message;
-};
-
 // Throws std::runtime_error when no usable CUDA device is available.
 DeviceInfo queryActiveDevice();
 
-// Exercises runtime discovery, allocation, H2D/D2H copies, a kernel launch,
-// CUDA-event timing, synchronization and numerical validation.
-SmokeTestResult runSmokeTest();
 
 } // namespace stitch::cuda_backend
