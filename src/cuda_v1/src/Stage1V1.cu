@@ -47,7 +47,6 @@ namespace {
 constexpr int kBlockWidth = 16;
 constexpr int kBlockHeight = 16;
 constexpr int kMaximumGaussianRadius = 5;
-constexpr int kMaximumGaussianTaps = 2 * kMaximumGaussianRadius + 1;
 
 // Clamp a coordinate to the image interval. This is the same replicate-border
 // behavior as std::clamp(x + k, 0, width - 1) in the V0 CPU implementation.

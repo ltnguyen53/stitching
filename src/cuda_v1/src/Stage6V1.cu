@@ -51,7 +51,11 @@ constexpr int kThreadsPerDpBlock = 256;
 constexpr float kLumaR = 0.299f;
 constexpr float kLumaG = 0.587f;
 constexpr float kLumaB = 0.114f;
-constexpr float kPyramidKernel[5] = {
+// This coefficient table is read directly by device kernels. A plain
+// namespace-scope constexpr variable is a host variable from NVCC's point of
+// view, so it cannot be referenced from __global__ code. Place the immutable
+// 5-tap Gaussian weights in CUDA constant memory instead.
+__device__ __constant__ float kPyramidKernel[5] = {
     1.0f / 16.0f, 4.0f / 16.0f, 6.0f / 16.0f,
     4.0f / 16.0f, 1.0f / 16.0f};
 

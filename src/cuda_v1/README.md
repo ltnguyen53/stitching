@@ -141,3 +141,22 @@ The DP recurrence depends on the preceding row. To avoid one launch per row or u
 ### Verification status
 
 `test_stage6_warp_blend_policy` is compiled in CPU-only mode and covers the host-side geometry, exposure median, seam fallback/backtracking, crop and pyramid-level rules. It does not validate CUDA kernels. This package was created without `nvcc` or an NVIDIA device; build/runtime, Compute Sanitizer, V0/V1 image parity and timing must be checked on Google Colab Tesla T4. All six stage APIs now have source implementations (24/24 planned kernels), but the command-line end-to-end V1 orchestration remains incomplete.
+
+
+## V1.7.1 – CUDA 13 NVCC constant-memory fix
+
+The V1.7 Colab CUDA 13.0 build exposed an address-space error in
+`Stage6V1.cu`: `kPyramidKernel` was a host-only namespace-scope `constexpr`
+array but was read by `pyrDownKernel` device code. It is now declared as
+`__device__ __constant__ float kPyramidKernel[5]`, placing the immutable
+Gaussian coefficients in device constant memory. The five weights and their
+order are unchanged, so this patch changes storage/address-space visibility,
+not the pyramid algorithm.
+
+Two unused declarations reported as NVCC warnings were also removed: the
+unused Gaussian tap-count constant in `Stage1V1.cu` and unused coordinate
+clamp helper in `Stage2V1.cu`. The Stage 1 helper that is actually used remains.
+
+The source patch is based on the user's CUDA 13.0.88 build log. The current
+editing environment has no `nvcc`, so the corrected CUDA build still needs
+to be re-run on Colab before claiming compilation or runtime success.

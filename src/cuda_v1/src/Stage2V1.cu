@@ -62,10 +62,6 @@ struct HarrisCandidateRecord {
 static_assert(std::is_trivially_copyable<HarrisCandidateRecord>::value,
               "Harris candidate records must be safe for device copies.");
 
-__device__ __forceinline__ int clampCoordinate(int coordinate, int limit) {
-    return coordinate < 0 ? 0 : (coordinate >= limit ? limit - 1 : coordinate);
-}
-
 // Bilinear sampling follows features.cpp::sampleBilinear(). Coordinates outside
 // the source image return zero; valid coordinates use the same four-neighbour
 // interpolation and clamp the upper neighbour at the last row/column.

@@ -411,3 +411,14 @@ The command exits non-zero when CUDA was not compiled or no CUDA device is avail
 `StageTimes` in V1 report stage wall-clock time (including the host work performed by that stage). The additional `CUDA_STAGE*_RECORDED_DEVICE_MS` fields sum CUDA event intervals exposed by each stage API; their exact inclusion of transfers varies by stage, so use the separate H2D/D2H event totals and do not label the recorded stage totals as pure kernel-only time. Image loading and JPEG saving remain outside the pipeline timer.
 
 CUDA compilation, numerical parity and runtime performance still require execution on the target GPU (Tesla T4). CPU-only CTest does not certify CUDA kernels.
+
+
+## V1.7.1 – CUDA 13 compile correction
+
+The V1.7.1 source corrects `kPyramidKernel` in `cuda_v1/src/Stage6V1.cu`
+from a host-only `constexpr` array to a `__device__ __constant__` array.
+CUDA 13.0 NVCC had reported that the former identifier was undefined in
+device code when compiling `pyrDownKernel`. This does not change the Gaussian
+weights or arithmetic order. Two unused declarations that generated NVCC
+remarks were also removed. Re-run the CUDA-enabled build on Colab to verify
+the correction; CPU-only tests do not validate CUDA compilation.
