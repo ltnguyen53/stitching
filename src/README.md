@@ -314,3 +314,11 @@ V1.3 triển khai đúng hai cờ cấu hình đang hoạt động trong V0: `us
 Trên Colab Tesla T4 cần đối chiếu: số descriptor hợp lệ, keypoint ID/order, dominant orientation, từng giá trị descriptor 128D, RootSIFT norm, keypoint native coordinates và scale. Dùng build numerical-check với `-DSTITCH_CUDA_DISABLE_FMAD=ON` để giảm một nguồn sai khác floating-point. Môi trường tạo package không có `nvcc`/GPU nên CUDA compilation, runtime, Compute Sanitizer và numerical parity thực tế chưa được xác nhận ở đây.
 
 **Trạng thái sau V1.3:** 10/24 kernel, 3/6 stage có source implementation; chưa có full V1 panorama và chưa có benchmark V1 hợp lệ.
+
+## CUDA V1 progress
+
+The current source contains Basic CUDA kernel implementations for Stage 1 (Preprocessing), Stage 2 (Harris Detection), Stage 3 (Description), and Stage 4 (Matching): 12 of the planned 24 kernels across four of the six pipeline stages. The full V1 panorama path is not integrated until Stages 5 and 6 are implemented. Stage 4's ratio test, mutual check, stable match ordering, and physical-duplicate filtering remain CPU-side by design.
+
+### V1.4 Matching details
+
+Stage 4 is implemented with `pairwiseDistanceKernel` and `nearestTwoKernel`. The latter is launched in both directions. CPU post-processing retains the exact ratio/mutual/sorting/physical-identity policy. The V1 pairwise kernel computes the full matrix (about 61 MiB at 4000×4000 features), whereas V0 uses dynamic early abandonment; the nearest-two outputs are designed to remain equivalent, but early-abandon counters are not comparable. CUDA compilation/runtime verification remains pending until a Colab Tesla T4 environment is used.

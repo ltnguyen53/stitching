@@ -63,6 +63,8 @@ if(STITCH_ENABLE_CUDA)
         cuda_v1/src/Stage1V1.cu
         cuda_v1/src/Stage2V1.cu
         cuda_v1/src/Stage3V1.cu
+        cuda_v1/src/Stage4V1.cu
+        cuda_v1/src/Stage4MatchingPolicy.cpp
     )
     target_include_directories(stitch_cuda_v1 PUBLIC
         include
@@ -96,8 +98,9 @@ else()
 
     add_library(stitch_cuda_v1 STATIC
         cuda_v1/src/cuda_pipeline_stub.cpp
+        cuda_v1/src/Stage4MatchingPolicy.cpp
     )
-    target_include_directories(stitch_cuda_v1 PUBLIC include)
+    target_include_directories(stitch_cuda_v1 PUBLIC include cuda_v1/include)
     target_link_libraries(stitch_cuda_v1 PUBLIC stitch_cuda_common)
 endif()
 
@@ -143,8 +146,11 @@ if(BUILD_TESTING)
     target_include_directories(test_resample_geometry PRIVATE include)
     add_test(NAME image_resampling_geometry COMMAND test_resample_geometry)
 
-    add_executable(test_matching tests/test_matching.cpp src/matching.cpp)
-    target_include_directories(test_matching PRIVATE include)
+    add_executable(test_matching
+        tests/test_matching.cpp
+        src/matching.cpp
+        cuda_v1/src/Stage4MatchingPolicy.cpp)
+    target_include_directories(test_matching PRIVATE include cuda_v1/include)
     add_test(NAME descriptor_matching_filters COMMAND test_matching)
 
     add_executable(test_validation_split

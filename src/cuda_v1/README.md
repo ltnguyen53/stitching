@@ -29,3 +29,26 @@ mapping that V0 applies after description.
 The complete six-stage panorama pipeline is not yet implemented, so the CLI
 does not claim that a CUDA panorama has been produced. The corresponding
 CPU-only stubs expose the common dispatcher API when CUDA is disabled.
+
+## V1.4 – Stage 4 Descriptor Matching
+
+V1.4 adds two CUDA kernels:
+
+- `pairwiseDistanceKernel`: one thread computes one A/B descriptor-pair squared-L2 distance over 128 values. It accumulates in `double` and stores the result as `float`, matching the numerical contract of V0's `l2DistanceSquared()` return value.
+- `nearestTwoKernel`: one thread owns one query feature and scans the opposite image's features. It is launched once for A→B and once for B→A. It applies the scale-ratio and maximum-distance filters and tracks the best two **distinct physical keypoint identities**, preserving V0's strict-comparison tie behavior.
+
+The CPU retains Lowe ratio tests in both directions, mutual cross-check, stable sorting by `(ratio, distance, index_a, index_b)`, and duplicate physical-keypoint removal. This follows the agreed CPU/GPU partition for V1.
+
+The basic V1 implementation materializes a row-major float distance matrix. At 4000 features per image, this requires 4000 × 4000 × 4 bytes (about 61 MiB). The full pairwise matrix deliberately does not use V0's dynamic early-abandon scheduling. This does not change nearest-two results because a pair abandoned by V0 had already exceeded both directional second-neighbor cutoffs and therefore could not update either nearest-two record. However, `early_abandoned_pairs` and `descriptor_evaluations` from V0 are not directly comparable to V1's full-matrix work; V1 reports `distance_pairs_computed`, `scale_compatible_pairs`, and `scale_rejected_pairs` separately.
+
+`Stage3DescriptionV1` now also retains the compact `keypoint_ids` array on the host. It is derived from the same downloaded `DeviceKeypoint` metadata and allows Stage 4's CPU finalization to preserve V0's physical-keypoint identity and duplicate-removal semantics without copying descriptor values to the host.
+
+CUDA compilation and runtime correctness must still be verified on the target Colab Tesla T4. A CPU-only build can validate the host finalization policy and V0 regression suite, but is not evidence that the `.cu` kernels have compiled or executed.
+
+### Stage 4 data flow and verification notes
+
+The Stage 3 device feature record includes the feature's source `keypoint_id`. Stage 3 now copies this ID into a small parallel host vector when it downloads compact keypoint metadata. This is required because `stitch::Keypoint` does not contain the physical identity field, while V0's matching code uses `Feature::keypoint_id` to group orientation variants.
+
+After the two nearest-two CUDA scans, only two arrays of `DeviceNearestTwo` records are copied to the host (one record per feature in each image). At 4000 features per side this is metadata-scale transfer, not a descriptor transfer. The pairwise distance matrix is released after the two directional scans; the original 128-D device descriptors remain owned by the Stage 3 result.
+
+The host finalizer preserves V0's strict tie comparisons and early return when either feature array contains fewer than two entries. Its dedicated CPU unit test compares the final match identities and ordering with V0's reference test cases, including duplicate physical-keypoint identities. The CUDA kernels themselves still require an actual CUDA build and execution on the target GPU.

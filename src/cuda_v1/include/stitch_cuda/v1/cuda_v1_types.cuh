@@ -4,6 +4,7 @@
 // cuda_common DeviceBuffer/DeviceImage wrappers.
 #pragma once
 
+#include <cstdint>
 #include <type_traits>
 
 namespace stitch_cuda::v1 {
@@ -30,6 +31,18 @@ struct DeviceMatch {
     float ratio;
 };
 
+
+// Result of scanning one query feature against all scale-compatible candidates.
+// The second candidate is tracked by physical-keypoint identity, not merely by
+// feature-array index, matching V0 when multiple orientation variants exist.
+struct DeviceNearestTwo {
+    int best_index;
+    long long best_identity;
+    float best_squared;
+    long long second_identity;
+    float second_squared;
+};
+
 struct DeviceHomography {
     double values[9];
 };
@@ -49,6 +62,8 @@ static_assert(std::is_trivially_copyable<DeviceFeature>::value,
               "DeviceFeature must remain trivially copyable.");
 static_assert(std::is_trivially_copyable<DeviceMatch>::value,
               "DeviceMatch must remain trivially copyable.");
+static_assert(std::is_trivially_copyable<DeviceNearestTwo>::value,
+              "DeviceNearestTwo must remain trivially copyable.");
 static_assert(std::is_trivially_copyable<DeviceHomography>::value,
               "DeviceHomography must remain trivially copyable.");
 static_assert(std::is_trivially_copyable<DeviceStageTiming>::value,

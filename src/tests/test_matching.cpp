@@ -1,9 +1,12 @@
 
 #include "stitch/matching.hpp"
+#include "stitch_cuda/v1/stage4_matching_policy.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <limits>
+#include <utility>
 
 namespace {
 stitch::Feature makeFeature(float scale, int dominant_bin) {
@@ -123,6 +126,90 @@ int main() {
     if (physical_pair_count != 1) {
         std::cerr << "The two directional variants were counted as multiple geometric correspondences\n";
         return 7;
+    }
+
+    // Exercise V1's CPU post-processing independently of CUDA. The distance
+    // matrix and nearest-two arrays are treated as GPU outputs; this test checks
+    // that ratio, mutual, ordering and physical-ID cleanup match V0's policy.
+    auto makeNearest = [](int best_index, long long best_identity,
+                          float best_squared, long long second_identity,
+                          float second_squared) {
+        stitch_cuda::v1::DeviceNearestTwo value{};
+        value.best_index = best_index;
+        value.best_identity = best_identity;
+        value.best_squared = best_squared;
+        value.second_identity = second_identity;
+        value.second_squared = second_squared;
+        return value;
+    };
+    std::vector<stitch_cuda::v1::DeviceNearestTwo> v1_forward{
+        makeNearest(0, -2, 0.0f, -3, 0.4f),
+        makeNearest(2, -4, 0.0f, -5, 0.4f)
+    };
+    std::vector<stitch_cuda::v1::DeviceNearestTwo> v1_reverse{
+        makeNearest(0, -2, 0.0f, -1, std::numeric_limits<float>::infinity()),
+        makeNearest(0, -2, 0.4f, -1, std::numeric_limits<float>::infinity()),
+        makeNearest(1, -3, 0.0f, -1, std::numeric_limits<float>::infinity()),
+        makeNearest(1, -3, 0.4f, -1, std::numeric_limits<float>::infinity())
+    };
+    const auto v1_policy = stitch_cuda::v1::finalizeStage4MatchingV1(
+        std::move(v1_forward), std::move(v1_reverse),
+        std::vector<Keypoint>{a[0].keypoint, a[1].keypoint},
+        std::vector<Keypoint>{b[0].keypoint, b[1].keypoint,
+                              b[2].keypoint, b[3].keypoint},
+        std::vector<int>{-1, -1}, std::vector<int>{-1, -1, -1, -1}, 8);
+    if (v1_policy.matches.size() != matches.size() ||
+        v1_policy.matches[0].index_a != matches[0].index_a ||
+        v1_policy.matches[0].index_b != matches[0].index_b ||
+        v1_policy.matches[1].index_a != matches[1].index_a ||
+        v1_policy.matches[1].index_b != matches[1].index_b) {
+        std::cerr << "V1 host finalization does not reproduce V0 match identities/order\n";
+        return 11;
+    }
+    if (v1_policy.diagnostics.forward_ratio_pass != diagnostics.ratio_pass ||
+        v1_policy.diagnostics.reverse_ratio_pass != diagnostics.reverse_ratio_pass ||
+        v1_policy.diagnostics.mutual_pass != diagnostics.mutual_pass ||
+        v1_policy.diagnostics.scale_rejected_pairs != diagnostics.scale_rejected_pairs) {
+        std::cerr << "V1 host finalization counters disagree with V0 ratio/scale/mutual policy\n";
+        return 12;
+    }
+
+    // A separate identity test ensures the CPU finalizer treats multiple
+    // descriptor variants of one physical keypoint as one geometric point.
+    std::vector<stitch_cuda::v1::DeviceNearestTwo> duplicate_forward{
+        makeNearest(0, 10, 0.0f, 11, 2.0f),
+        makeNearest(1, 10, 0.0f, 11, 2.0f),
+        makeNearest(2, 11, 0.0f, 10, 2.0f),
+        makeNearest(3, 12, 0.0f, 10, 2.0f)
+    };
+    std::vector<stitch_cuda::v1::DeviceNearestTwo> duplicate_reverse{
+        makeNearest(0, 7, 0.0f, 8, 2.0f),
+        makeNearest(1, 7, 0.0f, 8, 2.0f),
+        makeNearest(2, 8, 0.0f, 7, 2.0f),
+        makeNearest(3, 9, 0.0f, 7, 2.0f)
+    };
+    const auto duplicate_policy = stitch_cuda::v1::finalizeStage4MatchingV1(
+        std::move(duplicate_forward), std::move(duplicate_reverse),
+        std::vector<Keypoint>(4, Keypoint{}),
+        std::vector<Keypoint>(4, Keypoint{}),
+        std::vector<int>{7, 7, 8, 9}, std::vector<int>{10, 10, 11, 12}, 16);
+    if (duplicate_policy.matches.size() != 3 ||
+        duplicate_policy.diagnostics.physical_duplicate_rejected != 1) {
+        std::cerr << "V1 host finalization failed to remove duplicate physical-keypoint pairs\n";
+        return 13;
+    }
+
+    const auto small_input_policy = stitch_cuda::v1::finalizeStage4MatchingV1(
+        std::vector<stitch_cuda::v1::DeviceNearestTwo>(1),
+        std::vector<stitch_cuda::v1::DeviceNearestTwo>(1),
+        std::vector<Keypoint>(1, Keypoint{}),
+        std::vector<Keypoint>(1, Keypoint{}),
+        std::vector<int>{0}, std::vector<int>{0}, 0);
+    if (!small_input_policy.matches.empty() ||
+        small_input_policy.diagnostics.possible_pairs != 0 ||
+        small_input_policy.diagnostics.scale_rejected_pairs != 0) {
+        std::cerr << "V1 host finalization did not preserve V0's small-input early return\n";
+        return 14;
     }
 
     std::cout << "PASS: bidirectional Lowe ratio and mutual cross-check; forward passes="

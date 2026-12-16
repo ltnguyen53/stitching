@@ -1,6 +1,6 @@
 // CUDA V1 initialization entry point.
 // Stage-level kernel implementations are now present for Preprocessing,
-// Multi-scale Harris Detection and Description. The complete
+// Multi-scale Harris Detection, Description, and Descriptor Matching. The complete
 // six-stage panorama pipeline is still incomplete, so the CLI must not claim a
 // successful V1 panorama run until all remaining stages are integrated.
 #include "stitch/cuda_backend.hpp"
@@ -20,8 +20,9 @@ CudaFoundationStatus initializeCudaV1Foundation() {
     } else {
         status.message =
             "CUDA runtime and device initialized. Stage 1 preprocessing, Stage 2 "
-            "multi-scale Harris detection and Stage 3 descriptor kernels are "
-            "implemented; the full six-stage V1 panorama pipeline is not complete yet.";
+            "multi-scale Harris detection, Stage 3 descriptor, and Stage 4 matching "
+            "kernels are implemented; the full six-stage V1 panorama pipeline "
+            "is not complete yet.";
     }
     return status;
 }

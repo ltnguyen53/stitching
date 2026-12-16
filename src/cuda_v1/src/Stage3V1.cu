@@ -659,7 +659,9 @@ DescribedDeviceFeaturesV1 runStage3DescriptionV1(
     stream.synchronize();
 
     output.keypoints.reserve(valid_count);
+    output.keypoint_ids.reserve(valid_count);
     for (const DeviceKeypoint& source : compact_host_keypoints) {
+        output.keypoint_ids.push_back(source.keypoint_id);
         stitch::Keypoint keypoint;
         keypoint.x = source.x;
         keypoint.y = source.y;

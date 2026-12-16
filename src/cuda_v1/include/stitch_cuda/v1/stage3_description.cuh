@@ -31,6 +31,9 @@ struct Stage3DescriptionTiming {
 struct DescribedDeviceFeaturesV1 {
     DeviceBuffer<DeviceFeature> device_features;
     std::vector<stitch::Keypoint> keypoints;
+    // Stable physical-keypoint identities corresponding to the compact device features.
+    // Kept separately because stitch::Keypoint intentionally has no identity field.
+    std::vector<int> keypoint_ids;
     Stage3DescriptionTiming timing;
 
     std::size_t size() const noexcept { return device_features.size(); }
