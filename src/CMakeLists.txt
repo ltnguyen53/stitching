@@ -5,8 +5,6 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-option(STITCH_ENABLE_CUDA "Build the optional CUDA backend" OFF)
-
 find_package(JPEG REQUIRED)
 
 add_library(stitching_core STATIC
@@ -28,61 +26,6 @@ target_link_libraries(stitching_core PUBLIC JPEG::JPEG)
 
 add_executable(panorama_stitcher src/main.cpp)
 target_link_libraries(panorama_stitcher PRIVATE stitching_core)
-
-if(STITCH_ENABLE_CUDA)
-    if(CMAKE_VERSION VERSION_LESS 3.18)
-        message(FATAL_ERROR "CUDA V1 requires CMake 3.18 or newer; CPU V0 remains compatible with CMake 3.16.")
-    endif()
-    include(CheckLanguage)
-    check_language(CUDA)
-    if(NOT CMAKE_CUDA_COMPILER)
-        message(FATAL_ERROR
-            "STITCH_ENABLE_CUDA=ON, but no CUDA compiler (nvcc) was found. "
-            "Select a Colab GPU runtime and verify `nvcc --version` first, or configure with STITCH_ENABLE_CUDA=OFF.")
-    endif()
-
-    # Set the T4 default before enabling CUDA so CMake initializes CUDA
-    # targets with sm_75. A command-line value always takes precedence.
-    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "")
-        set(CMAKE_CUDA_ARCHITECTURES 75 CACHE STRING "CUDA architectures to compile" FORCE)
-    endif()
-
-    enable_language(CUDA)
-    find_package(CUDAToolkit REQUIRED)
-    set(CMAKE_CUDA_STANDARD 17)
-    set(CMAKE_CUDA_STANDARD_REQUIRED ON)
-
-    # CUDA V1 kernels are split by the six algorithm stages so each stage can
-    # be inspected and maintained independently. cuda_pipeline.cu contains
-    # host-side orchestration only; it does not contain the kernel bodies.
-    add_library(stitch_cuda_common STATIC
-        cuda_common/src/cuda_backend.cu
-        cuda_common/src/cuda_pipeline.cu
-        cuda_v1/src/Stage1V1.cu
-        cuda_v1/src/Stage2V1.cu
-        cuda_v1/src/Stage3V1.cu
-        cuda_v1/src/Stage4V1.cu
-        cuda_v1/src/Stage5V1.cu
-        cuda_v1/src/Stage6V1_Warp.cu
-        cuda_v1/src/Stage6V1_Seam.cu
-        cuda_v1/src/Stage6V1_Blend.cu
-    )
-    target_include_directories(stitch_cuda_common PUBLIC
-        "${CMAKE_CURRENT_SOURCE_DIR}/cuda_common/include"
-        "${CMAKE_CURRENT_SOURCE_DIR}/cuda_v1/include"
-        "${CMAKE_CURRENT_SOURCE_DIR}/include"
-    )
-    target_link_libraries(stitch_cuda_common PUBLIC CUDA::cudart stitching_core)
-    set_target_properties(stitch_cuda_common PROPERTIES
-        CUDA_SEPARABLE_COMPILATION ON
-        POSITION_INDEPENDENT_CODE ON
-    )
-
-    target_compile_definitions(panorama_stitcher PRIVATE STITCH_HAS_CUDA=1)
-    target_link_libraries(panorama_stitcher PRIVATE stitch_cuda_common)
-else()
-    target_compile_definitions(panorama_stitcher PRIVATE STITCH_HAS_CUDA=0)
-endif()
 
 if(MSVC)
     target_compile_options(stitching_core PRIVATE /W4)
@@ -141,5 +84,4 @@ if(BUILD_TESTING)
         add_test(NAME synthetic_pair_generation
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_synthetic_pair_generation.py)
     endif()
-
 endif()
