@@ -33,13 +33,15 @@ struct ProgramOptions {
 
 void printUsage(const char* program_name) {
     std::cout << "USAGE:\n  " << program_name
-              << " <left_image_path.jpg> <right_image_path.jpg> <panorama_path.jpg> --version 0|1"
+              << " <left_image_path.jpg> <right_image_path.jpg> <panorama_path.jpg> --version 0|1|2|3"
               << " [--runs N] [--working-dimension PX] [--validation-offset N]"
               << " [--reference-image left|right] [--strict-quality]\n"
               << " [--disable-exposure-compensation] [--disable-seam-finding]"
               << " [--disable-multiband-blending] [--dump-intermediates DIR]\n\n"
               << "Version 0: sequential CPU Homography-only reference implementation.\n"
               << "Version 1: complete six-stage Basic CUDA pipeline (requires CUDA build and NVIDIA GPU).\n"
+              << "Version 2: V1 with shared-memory tiled NMS in Stage 2.\n"
+              << "Version 3: V2 with GPU compaction of surviving Stage 2 candidates.\n"
               << "Pipeline: resize -> preprocess -> Harris features -> 128D RootSIFT descriptors -> "
               << "matching -> spatial validation split -> Homography RANSAC/validation -> "
               << "projective warp -> exposure compensation -> seam finding -> multi-band blending -> crop.\n";
@@ -58,7 +60,7 @@ ProgramOptions parseArguments(int argc, char** argv) {
     }
     if (argc < 5) {
         printUsage(argv[0]);
-        throw std::runtime_error("Provide the LEFT image path, RIGHT image path, panorama output path, and --version 0|1.");
+        throw std::runtime_error("Provide the LEFT image path, RIGHT image path, panorama output path, and --version 0|1|2|3.");
     }
 
     ProgramOptions options;
@@ -89,8 +91,9 @@ ProgramOptions parseArguments(int argc, char** argv) {
         }
     }
 
-    if (options.version != 0 && options.version != 1)
-        throw std::runtime_error("--version accepts only 0 (CPU V0) or 1 (CUDA V1).");
+    if (options.version < 0 || options.version > 3)
+        throw std::runtime_error(
+            "--version accepts only 0 (CPU V0), 1 (CUDA V1), 2 (CUDA V2) or 3 (CUDA V3).");
     if (options.runs < 1) throw std::runtime_error("--runs must be at least 1.");
     if (options.working_dimension < 256 || options.working_dimension > 8192)
         throw std::runtime_error("--working-dimension must be in the range [256, 8192].");
@@ -127,14 +130,23 @@ int main(int argc, char** argv) {
     try {
         const ProgramOptions options = parseArguments(argc, argv);
 
+        const bool use_cuda = options.version >= 1;
+        const bool use_tiled_nms = options.version >= 2;
+        const bool compact_stage2_candidates = options.version >= 3;
+        const char* cuda_program_name = options.version == 3
+            ? "Panorama stitching - CUDA V3 Tiled NMS with Candidate Compaction\n"
+            : (options.version == 2
+                ? "Panorama stitching - CUDA V2 Shared-Memory Tiled NMS\n"
+                : "Panorama stitching - CUDA V1 Basic\n");
+
         stitch::CudaRuntimeInfo cuda_runtime;
-        if (options.version == 1) {
+        if (use_cuda) {
             const stitch::CudaFoundationStatus cuda_status =
                 stitch::initializeCudaV1Foundation();
             cuda_runtime = cuda_status.runtime;
 
-            std::cout << "PROGRAM: Panorama stitching - CUDA V1 Basic\n"
-                      << "VERSION: 1\n"
+            std::cout << "PROGRAM: " << cuda_program_name
+                      << "VERSION: " << options.version << '\n'
                       << "CUDA_BACKEND_COMPILED: " << (cuda_runtime.backend_compiled ? "YES" : "NO") << '\n'
                       << "CUDA_RUNTIME_AVAILABLE: " << (cuda_runtime.runtime_available ? "YES" : "NO") << '\n'
                       << "CUDA_DEVICE_COUNT: " << cuda_runtime.device_count << '\n';
@@ -174,8 +186,8 @@ int main(int argc, char** argv) {
         const stitch::Image& image_b = use_left_as_reference ? right : left;
 
         std::cout << "PROGRAM: "
-                  << (options.version == 1 ? "Panorama stitching - CUDA V1 Basic\n"
-                                           : "Panorama stitching - sequential CPU Homography-only\n")
+                  << (use_cuda ? cuda_program_name
+                               : "Panorama stitching - sequential CPU Homography-only\n")
                   << "TRANSFORM_MODEL: GLOBAL_HOMOGRAPHY\n"
                   << "INPUT_LEFT_SIZE: " << left.width << " x " << left.height << " px\n"
                   << "INPUT_RIGHT_SIZE: " << right.width << " x " << right.height << " px\n"
@@ -188,10 +200,18 @@ int main(int argc, char** argv) {
                   << "DYNAMIC_PROGRAMMING_SEAM: " << (options.render_options.dynamic_seam_finding ? "ENABLED" : "DISABLED") << '\n'
                   << "MULTIBAND_BLENDING: " << (options.render_options.multi_band_blending ? "ENABLED" : "DISABLED") << '\n'
                   << "PIPELINE_DESCRIPTION: "
-                  << (options.version == 1
-                      ? "CUDA V1: resize(CPU) -> preprocess(GPU) -> Harris(GPU) -> descriptor(GPU) -> "
+                  << (use_cuda
+                      ? (options.version == 3
+                          ? "CUDA V3: resize(CPU) -> preprocess(GPU) -> Harris tiled NMS + candidate compaction(GPU) -> descriptor(GPU) -> "
+                            "matching(GPU distance/nearest-two + CPU policy) -> Homography(GPU fit/score + CPU control) -> "
+                            "warp/exposure/seam/blending(GPU core + CPU metadata/post-processing)"
+                          : (options.version == 2
+                          ? "CUDA V2: resize(CPU) -> preprocess(GPU) -> Harris tiled NMS(GPU) -> descriptor(GPU) -> "
+                            "matching(GPU distance/nearest-two + CPU policy) -> Homography(GPU fit/score + CPU control) -> "
+                            "warp/exposure/seam/blending(GPU core + CPU metadata/post-processing)"
+                          : "CUDA V1: resize(CPU) -> preprocess(GPU) -> Harris(GPU) -> descriptor(GPU) -> "
                         "matching(GPU distance/nearest-two + CPU policy) -> Homography(GPU fit/score + CPU control) -> "
-                        "warp/exposure/seam/blending(GPU core + CPU metadata/post-processing)"
+                        "warp/exposure/seam/blending(GPU core + CPU metadata/post-processing)"))
                       : stitch::pipelineDescription()) << '\n'
                   << "INTERMEDIATE_DUMP: "
                   << (options.dump_intermediates_directory.empty() ? "DISABLED" : options.dump_intermediates_directory) << '\n';
@@ -200,10 +220,11 @@ int main(int argc, char** argv) {
         // a separate diagnostic execution is performed after timing so disk I/O
         // and debug D2H copies cannot contaminate the benchmark measurements.
         const auto run_selected_pipeline = [&]() {
-            if (options.version == 1) {
+            if (use_cuda) {
                 return stitch::runCudaV1Pipeline(
                     image_a, image_b, options.working_dimension, options.validation_offset,
-                    options.render_options, std::string{});
+                    options.render_options, std::string{},
+                    use_tiled_nms, compact_stage2_candidates);
             }
             return stitch::runPipeline(
                 image_a, image_b, options.working_dimension, options.validation_offset,
@@ -227,6 +248,7 @@ int main(int argc, char** argv) {
             samples->reserve(static_cast<std::size_t>(options.runs));
         }
 
+        std::vector<stitch::CudaPipelineTimingDiagnostics> cuda_samples;
         stitch::PipelineResult final_result;
         for (int run_index = 0; run_index < options.runs; ++run_index) {
             final_result = run_selected_pipeline();
@@ -242,15 +264,17 @@ int main(int argc, char** argv) {
             quality_times.push_back(final_result.times.quality_ms);
             other_times.push_back(final_result.times.other_ms);
             total_times.push_back(final_result.times.total_ms);
+            cuda_samples.push_back(final_result.cuda_timing);
             std::cout << "RUN: " << (run_index + 1) << '/' << options.runs << " - "
                       << std::fixed << std::setprecision(2)
                       << final_result.times.total_ms << " ms\n";
         }
 
-        if (options.version == 1 && !options.dump_intermediates_directory.empty()) {
+        if (use_cuda && !options.dump_intermediates_directory.empty()) {
             const stitch::PipelineResult dump_result = stitch::runCudaV1Pipeline(
                 image_a, image_b, options.working_dimension, options.validation_offset,
-                options.render_options, options.dump_intermediates_directory);
+                options.render_options, options.dump_intermediates_directory,
+                use_tiled_nms, compact_stage2_candidates);
             if (!dump_result.success) {
                 throw std::runtime_error(
                     "The untimed intermediate-dump execution failed: " + dump_result.failure_reason);
@@ -307,9 +331,9 @@ int main(int argc, char** argv) {
                   << "NORMALIZED_HOLDOUT_P90: " << final_result.stats.quality.normalized_holdout_p90 << '\n'
                   << "QUALITY_STATUS: " << qualityStatusLabel(final_result.stats.quality.status) << '\n';
 
-        if (options.version == 1) {
+        if (use_cuda) {
             const auto& cuda = final_result.cuda_timing;
-            std::cout << "CUDA_V1_PIPELINE_STATUS: FULL_PIPELINE_EXECUTED\n"
+            std::cout << "CUDA_V" << options.version << "_PIPELINE_STATUS: FULL_PIPELINE_EXECUTED\n"
                       << "CUDA_STAGE1_RECORDED_DEVICE_MS: " << cuda.stage1_recorded_device_ms << '\n'
                       << "CUDA_STAGE2_RECORDED_DEVICE_MS: " << cuda.stage2_recorded_device_ms << '\n'
                       << "CUDA_STAGE3_RECORDED_DEVICE_MS: " << cuda.stage3_recorded_device_ms << '\n'
@@ -358,6 +382,43 @@ int main(int argc, char** argv) {
         printTiming("UNACCOUNTED_TIME_MS", other_times);
         std::cout << "END_TO_END_AVERAGE_MS: " << calculateMean(total_times)
                   << "\nEND_TO_END_MINIMUM_MS: " << calculateMinimum(total_times) << '\n';
+
+        if (use_cuda) {
+            // Stage 2 breakdown: mean over timed runs, both images, all levels.
+            using Sample = stitch::CudaPipelineTimingDiagnostics;
+            const auto mean = [&](double Sample::*field) {
+                double sum = 0.0;
+                for (const Sample& sample : cuda_samples) sum += sample.*field;
+                return sum / static_cast<double>(cuda_samples.size());
+            };
+            const double scale_space = mean(&Sample::stage2_scale_space_ms);
+            const double sobel = mean(&Sample::stage2_sobel_ms);
+            const double harris = mean(&Sample::stage2_harris_ms);
+            const double block_max = mean(&Sample::stage2_block_max_ms);
+            const double nms = mean(&Sample::stage2_nms_ms);
+            const double download = mean(&Sample::stage2_download_ms);
+            const double selection = mean(&Sample::stage2_host_selection_ms);
+            double nms_minimum = cuda_samples.front().stage2_nms_ms;
+            for (const Sample& sample : cuda_samples)
+                nms_minimum = std::min(nms_minimum, sample.stage2_nms_ms);
+            const double other = calculateMean(detection_times) -
+                (scale_space + sobel + harris + block_max + nms + download + selection);
+            std::cout << "STAGE2_SCALE_SPACE_MS: " << scale_space << '\n'
+                      << "STAGE2_SOBEL_MS: " << sobel << '\n'
+                      << "STAGE2_HARRIS_RESPONSE_MS: " << harris << '\n'
+                      << "STAGE2_BLOCK_MAX_MS: " << block_max << '\n'
+                      << "STAGE2_NMS_KERNEL_MS: " << nms << '\n'
+                      << "STAGE2_NMS_KERNEL_MIN_MS: " << nms_minimum << '\n'
+                      << "STAGE2_CANDIDATE_DOWNLOAD_MS: " << download << '\n'
+                      << "STAGE2_HOST_SELECTION_MS: " << selection << '\n'
+                      << "STAGE2_HOST_OTHER_MS: " << other << '\n'
+                      << "STAGE2_SCALE_PIXELS: "
+                      << final_result.cuda_timing.stage2_scale_pixels << '\n'
+                      << "STAGE2_RECORDS_DOWNLOADED: "
+                      << final_result.cuda_timing.stage2_records_downloaded << '\n'
+                      << "STAGE2_NMS_SURVIVORS: "
+                      << final_result.cuda_timing.stage2_nms_survivors << '\n';
+        }
 
         if (options.strict_quality) {
             if (final_result.stats.quality.status == "FAIL") return 3;

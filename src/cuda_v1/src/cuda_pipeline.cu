@@ -1,8 +1,8 @@
 // ============================================================================
-// CUDA V1 - END-TO-END PIPELINE ORCHESTRATION
+// CUDA V1/V2/V3 - END-TO-END PIPELINE ORCHESTRATION
 // ============================================================================
 // This file connects the independently implemented Stage 1-6 APIs into the
-// actual `--version 1` execution path. Numerical image/feature computations
+// actual CUDA execution paths. Numerical image/feature computations
 // remain in the CUDA stage translation units. CPU work is limited to the
 // policies intentionally retained from V0: resize, candidate/match bookkeeping,
 // validation split, RANSAC schedule/refit, canvas metadata, seam backtracking,
@@ -290,9 +290,9 @@ CudaFoundationStatus initializeCudaV1Foundation() {
         status.message = status.runtime.error_message;
     } else {
         status.message =
-            "CUDA runtime and device are initialized. The V1 end-to-end orchestration "
-            "connects all six stage APIs; execute --version 1 with real input images "
-            "to verify the complete CUDA panorama on this device.";
+            "CUDA runtime and device are initialized. The end-to-end orchestration "
+            "connects all six stage APIs; execute --version 1, 2 or 3 with real input "
+            "images to verify the complete CUDA panorama on this device.";
     }
     return status;
 }
@@ -303,7 +303,9 @@ PipelineResult runCudaV1Pipeline(
     int working_dimension,
     int holdout_offset,
     const RenderOptions& render_options,
-    const std::string& dump_directory) {
+    const std::string& dump_directory,
+    bool use_tiled_nms,
+    bool compact_stage2_candidates) {
     PipelineResult result;
 
     if (image_a.empty() || image_b.empty()) {
@@ -375,8 +377,10 @@ PipelineResult runCudaV1Pipeline(
     // selection remains in the stage API's host policy, like V0.
     // ---------------------------------------------------------------------
     stage_start = Clock::now();
-    auto harris_a = stitch_cuda::v1::runStage2HarrisDetectionV1(preprocessed_a.gray, stream);
-    auto harris_b = stitch_cuda::v1::runStage2HarrisDetectionV1(preprocessed_b.gray, stream);
+    auto harris_a = stitch_cuda::v1::runStage2HarrisDetectionV1(
+        preprocessed_a.gray, stream, use_tiled_nms, compact_stage2_candidates);
+    auto harris_b = stitch_cuda::v1::runStage2HarrisDetectionV1(
+        preprocessed_b.gray, stream, use_tiled_nms, compact_stage2_candidates);
     result.times.detect_ms = elapsedMilliseconds(stage_start, Clock::now());
     result.stats.keypoints_a = harris_a.keypoints.size();
     result.stats.keypoints_b = harris_b.keypoints.size();
@@ -384,10 +388,25 @@ PipelineResult runCudaV1Pipeline(
     countKeypointsByScale(harris_b.keypoints, result.stats.keypoints_by_octave_b);
     result.cuda_timing.stage2_recorded_device_ms =
         harris_a.timing.total_gpu_ms + harris_b.timing.total_gpu_ms;
-    for (const auto& level : harris_a.timing.levels)
-        result.cuda_timing.device_to_host_ms += level.candidate_download_ms;
-    for (const auto& level : harris_b.timing.levels)
-        result.cuda_timing.device_to_host_ms += level.candidate_download_ms;
+    for (const auto* harris : {&harris_a, &harris_b}) {
+        auto& diagnostics = result.cuda_timing;
+        diagnostics.stage2_host_selection_ms += harris->timing.host_candidate_selection_ms;
+        for (const auto& level : harris->timing.levels) {
+            diagnostics.device_to_host_ms += level.candidate_download_ms;
+            diagnostics.stage2_scale_space_ms += level.scale_blur_ms + level.resample_ms;
+            diagnostics.stage2_sobel_ms += level.sobel_products_ms;
+            diagnostics.stage2_harris_ms += level.harris_response_ms;
+            diagnostics.stage2_block_max_ms += level.block_max_ms;
+            diagnostics.stage2_nms_ms += level.nms_subpixel_ms;
+            diagnostics.stage2_download_ms += level.candidate_download_ms;
+            const std::size_t pixel_count =
+                static_cast<std::size_t>(level.width) * level.height;
+            diagnostics.stage2_scale_pixels += pixel_count;
+            diagnostics.stage2_records_downloaded +=
+                level.candidate_records_downloaded;
+            diagnostics.stage2_nms_survivors += level.candidate_count;
+        }
+    }
 
     // ---------------------------------------------------------------------
     // Stage 3: descriptor computation and RootSIFT. Descriptor arrays stay on

@@ -40,17 +40,21 @@ CudaRuntimeInfo queryCudaRuntimeInfo();
 // CUDA runtime/device initialization used before the full V1 pipeline call.
 CudaFoundationStatus initializeCudaV1Foundation();
 
-// Execute the complete six-stage CUDA V1 panorama pipeline. Resize remains on
+// Execute the complete six-stage CUDA panorama pipeline. Resize remains on
 // the CPU as in the agreed V1 split; Stage 1 receives the resulting working
 // RGB images, while Stage 6 receives the original native-resolution images.
 // `dump_directory` is optional; when non-empty, supported intermediate arrays,
 // metadata and Stage-6 diagnostic images are written for V0/V1 comparison.
+// `use_tiled_nms` selects the V2 NMS kernel; `compact_stage2_candidates`
+// selects the V3 survivor compaction path and requires tiled NMS.
 PipelineResult runCudaV1Pipeline(
     const Image& image_a,
     const Image& image_b,
     int working_dimension = 1920,
     int holdout_offset = 0,
     const RenderOptions& render_options = RenderOptions{},
-    const std::string& dump_directory = {});
+    const std::string& dump_directory = {},
+    bool use_tiled_nms = false,
+    bool compact_stage2_candidates = false);
 
 } // namespace stitch

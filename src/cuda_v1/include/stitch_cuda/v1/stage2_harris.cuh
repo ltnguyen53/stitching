@@ -25,6 +25,7 @@ struct Stage2HarrisLevelTiming {
     float nms_subpixel_ms = 0.0f;
     float candidate_download_ms = 0.0f;
     std::size_t candidate_count = 0;
+    std::size_t candidate_records_downloaded = 0;
 };
 
 struct Stage2HarrisTiming {
@@ -55,12 +56,14 @@ struct HarrisDetectionResultV1 {
 //   - round-robin cell selection and per-cell caps
 //   - global response ordering and cross-scale duplicate removal
 //
-// The candidate records are copied to the host because the V0 selection policy
-// requires deterministic ordering across cells and scales. The input image is
-// not modified. The supplied stream is synchronized before temporary device
-// buffers are released and before this function returns.
+// Candidate records are copied to the host because the V0 selection policy
+// requires deterministic ordering across cells and scales. V3 copies only the
+// compacted NMS survivors. The input image is not modified. The supplied
+// stream is synchronized before temporary device buffers are released.
 HarrisDetectionResultV1 runStage2HarrisDetectionV1(
     const DeviceGrayImage& preprocessed_gray,
-    CudaStream& stream);
+    CudaStream& stream,
+    bool use_tiled_nms = false,
+    bool compact_candidates = false);
 
 } // namespace stitch_cuda::v1

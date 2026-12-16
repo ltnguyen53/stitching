@@ -220,6 +220,17 @@ struct CudaPipelineTimingDiagnostics {
     double host_to_device_ms = 0.0;
     double device_to_host_ms = 0.0;
     double total_recorded_device_ms = 0.0;
+    // Stage 2 breakdown, summed over all scale levels of both images.
+    double stage2_scale_space_ms = 0.0;
+    double stage2_sobel_ms = 0.0;
+    double stage2_harris_ms = 0.0;
+    double stage2_block_max_ms = 0.0;
+    double stage2_nms_ms = 0.0;
+    double stage2_download_ms = 0.0;
+    double stage2_host_selection_ms = 0.0;
+    std::size_t stage2_scale_pixels = 0;
+    std::size_t stage2_records_downloaded = 0;
+    std::size_t stage2_nms_survivors = 0;
     bool intermediates_dumped = false;
     std::string dump_directory;
 };

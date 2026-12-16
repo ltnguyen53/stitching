@@ -17,9 +17,8 @@
 //   6. Return candidates to the CPU for the unchanged cell quota, round-robin,
 //      global sorting and cross-scale duplicate-removal policy.
 //
-// No shared-memory tiling, fast math, device-side top-K or atomic compaction is
-// used here. The only shared memory is the straightforward block reduction in
-// blockMaxKernel, which is needed to obtain the image-wide threshold reference.
+// The V1 path uses fixed-position candidate records and global-memory NMS.
+// V2/V3 tiled-NMS implementations are included below from cuda_v2/.
 // ============================================================================
 
 #include "stitch_cuda/v1/stage2_harris.cuh"
@@ -61,6 +60,17 @@ struct HarrisCandidateRecord {
 };
 static_assert(std::is_trivially_copyable<HarrisCandidateRecord>::value,
               "Harris candidate records must be safe for device copies.");
+
+struct CompactedHarrisCandidate {
+    unsigned int pixel_index;
+    float normalized_response;
+    float offset_x;
+    float offset_y;
+};
+static_assert(std::is_trivially_copyable<CompactedHarrisCandidate>::value,
+              "Compacted Harris candidates must be safe for device copies.");
+static_assert(sizeof(CompactedHarrisCandidate) == 4 * sizeof(float),
+              "Compacted Harris candidates must remain a 16-byte record.");
 
 // Bilinear sampling follows features.cpp::sampleBilinear(). Coordinates outside
 // the source image return zero; valid coordinates use the same four-neighbour
@@ -453,6 +463,9 @@ __global__ void nmsSubpixelKernel(
     candidate.valid = 1;
 }
 
+// CUDA V2 kernel (shared-memory tiled NMS).
+#include "../../cuda_v2/Stage2NmsTiledV2.cuh"
+
 struct HostCandidate {
     int x = 0;
     int y = 0;
@@ -463,14 +476,16 @@ struct HostCandidate {
 
 // This function is intentionally CPU-side. It reproduces the cell assignment,
 // deterministic within-cell ordering and round-robin quota policy in V0.
-std::vector<stitch::Keypoint> selectCandidatesForLevelV0Policy(
-    const std::vector<HarrisCandidateRecord>& records,
+template <typename Record, typename DecodeCandidate>
+std::vector<stitch::Keypoint> selectCandidatesForLevelV0PolicyImpl(
+    const std::vector<Record>& records,
     int width,
     int height,
     int octave,
     float scale,
     int feature_quota,
-    int max_features_per_cell) {
+    int max_features_per_cell,
+    DecodeCandidate decode_candidate) {
     if (feature_quota <= 0 || width <= 0 || height <= 0) {
         return {};
     }
@@ -483,18 +498,17 @@ std::vector<stitch::Keypoint> selectCandidatesForLevelV0Policy(
         static_cast<std::size_t>(stitch::Config::grid_cols * stitch::Config::grid_rows));
 
     for (std::size_t index = 0; index < records.size(); ++index) {
-        const HarrisCandidateRecord& record = records[index];
-        if (record.valid == 0) {
+        HostCandidate candidate;
+        if (!decode_candidate(records[index], index, candidate)) {
             continue;
         }
 
-        const int x = static_cast<int>(index % static_cast<std::size_t>(width));
-        const int y = static_cast<int>(index / static_cast<std::size_t>(width));
-        const int grid_x = std::min(stitch::Config::grid_cols - 1, x / cell_width);
-        const int grid_y = std::min(stitch::Config::grid_rows - 1, y / cell_height);
+        const int grid_x =
+            std::min(stitch::Config::grid_cols - 1, candidate.x / cell_width);
+        const int grid_y =
+            std::min(stitch::Config::grid_rows - 1, candidate.y / cell_height);
         cells[static_cast<std::size_t>(grid_y * stitch::Config::grid_cols + grid_x)]
-            .push_back({x, y, record.normalized_response,
-                        record.offset_x, record.offset_y});
+            .push_back(candidate);
     }
 
     for (auto& cell : cells) {
@@ -549,6 +563,62 @@ std::vector<stitch::Keypoint> selectCandidatesForLevelV0Policy(
     return selected;
 }
 
+std::vector<stitch::Keypoint> selectCandidatesForLevelV0Policy(
+    const std::vector<HarrisCandidateRecord>& records,
+    int width,
+    int height,
+    int octave,
+    float scale,
+    int feature_quota,
+    int max_features_per_cell) {
+    return selectCandidatesForLevelV0PolicyImpl(
+        records, width, height, octave, scale, feature_quota,
+        max_features_per_cell,
+        [width](const HarrisCandidateRecord& record, std::size_t index,
+                HostCandidate& candidate) {
+            if (record.valid == 0) {
+                return false;
+            }
+            candidate = {
+                static_cast<int>(index % static_cast<std::size_t>(width)),
+                static_cast<int>(index / static_cast<std::size_t>(width)),
+                record.normalized_response, record.offset_x, record.offset_y};
+            return true;
+        });
+}
+
+std::vector<stitch::Keypoint> selectCompactedCandidatesForLevelV0Policy(
+    const std::vector<CompactedHarrisCandidate>& records,
+    int width,
+    int height,
+    int octave,
+    float scale,
+    int feature_quota,
+    int max_features_per_cell) {
+    if (feature_quota <= 0 || width <= 0 || height <= 0) {
+        return {};
+    }
+
+    const std::size_t pixel_count =
+        static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
+    return selectCandidatesForLevelV0PolicyImpl(
+        records, width, height, octave, scale, feature_quota,
+        max_features_per_cell,
+        [pixel_count, width](const CompactedHarrisCandidate& record,
+                             std::size_t, HostCandidate& candidate) {
+            const std::size_t index = record.pixel_index;
+            if (index >= pixel_count) {
+                throw std::runtime_error(
+                    "Compacted Harris candidate contains an out-of-range pixel index.");
+            }
+            candidate = {
+                static_cast<int>(index % static_cast<std::size_t>(width)),
+                static_cast<int>(index / static_cast<std::size_t>(width)),
+                record.normalized_response, record.offset_x, record.offset_y};
+            return true;
+        });
+}
+
 void applyGlobalV0SelectionPolicy(
     std::vector<stitch::Keypoint>& all_keypoints,
     int maximum_total_features) {
@@ -596,13 +666,16 @@ void applyGlobalV0SelectionPolicy(
 
 struct LevelCandidatesResult {
     std::vector<HarrisCandidateRecord> records;
+    std::vector<CompactedHarrisCandidate> compact_records;
     Stage2HarrisLevelTiming timing;
 };
 
 LevelCandidatesResult runHarrisLevelOnDevice(
     const DeviceGrayImage& gray,
     int octave,
-    CudaStream& stream) {
+    CudaStream& stream,
+    bool use_tiled_nms,
+    bool compact_candidates) {
     LevelCandidatesResult result;
     const int width = gray.width();
     const int height = gray.height();
@@ -617,13 +690,28 @@ LevelCandidatesResult runHarrisLevelOnDevice(
 
     const std::size_t pixel_count =
         static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
+    if (compact_candidates &&
+        pixel_count > static_cast<std::size_t>(
+            std::numeric_limits<unsigned int>::max())) {
+        throw std::overflow_error(
+            "Stage 2 compact-candidate mode supports at most UINT_MAX pixels per scale.");
+    }
 
     DeviceBuffer<float> ix2(pixel_count);
     DeviceBuffer<float> iy2(pixel_count);
     DeviceBuffer<float> ixy(pixel_count);
     DeviceBuffer<float> response(pixel_count);
     DeviceBuffer<float> maximum_response(1);
-    DeviceBuffer<HarrisCandidateRecord> candidate_records(pixel_count);
+    DeviceBuffer<HarrisCandidateRecord> candidate_records;
+    DeviceBuffer<CompactedHarrisCandidate> compact_candidate_records;
+    DeviceBuffer<unsigned int> compact_candidate_count;
+    if (compact_candidates) {
+        compact_candidate_records.allocate(pixel_count);
+        compact_candidate_count.allocate(1);
+        compact_candidate_count.zero(stream.get());
+    } else {
+        candidate_records.allocate(pixel_count);
+    }
 
     const dim3 block(kBlockWidth, kBlockHeight);
     const dim3 grid(
@@ -664,17 +752,44 @@ LevelCandidatesResult runHarrisLevelOnDevice(
     block_max_timer.stop(stream.get());
 
     nms_timer.start(stream.get());
-    nmsSubpixelKernel<<<grid, block, 0, stream.get()>>>(
-        response.data(), maximum_response.data(), candidate_records.data(),
-        width, height, border, stitch::Config::nms_radius,
-        stitch::Config::relative_harris_threshold);
-    STITCH_CUDA_CHECK_LAUNCH("nmsSubpixelKernel");
+    if (compact_candidates) {
+        nmsSubpixelTiledKernel<true><<<grid, block, 0, stream.get()>>>(
+            response.data(), maximum_response.data(), nullptr,
+            compact_candidate_records.data(), compact_candidate_count.data(),
+            width, height, border, stitch::Config::relative_harris_threshold);
+        STITCH_CUDA_CHECK_LAUNCH("nmsSubpixelTiledCompactKernel");
+    } else if (use_tiled_nms) {
+        nmsSubpixelTiledKernel<false><<<grid, block, 0, stream.get()>>>(
+            response.data(), maximum_response.data(), candidate_records.data(),
+            nullptr, nullptr, width, height, border,
+            stitch::Config::relative_harris_threshold);
+        STITCH_CUDA_CHECK_LAUNCH("nmsSubpixelTiledKernel");
+    } else {
+        nmsSubpixelKernel<<<grid, block, 0, stream.get()>>>(
+            response.data(), maximum_response.data(), candidate_records.data(),
+            width, height, border, stitch::Config::nms_radius,
+            stitch::Config::relative_harris_threshold);
+        STITCH_CUDA_CHECK_LAUNCH("nmsSubpixelKernel");
+    }
     nms_timer.stop(stream.get());
 
-    result.records.resize(pixel_count);
     download_timer.start(stream.get());
-    candidate_records.copyToHost(
-        result.records.data(), result.records.size(), stream.get());
+    if (compact_candidates) {
+        unsigned int compact_count = 0;
+        compact_candidate_count.copyToHost(&compact_count, 1, stream.get());
+        stream.synchronize();
+        if (static_cast<std::size_t>(compact_count) > pixel_count) {
+            throw std::runtime_error(
+                "Stage 2 compact-candidate count exceeds the scale pixel count.");
+        }
+        result.compact_records.resize(compact_count);
+        compact_candidate_records.copyToHost(
+            result.compact_records.data(), result.compact_records.size(), stream.get());
+    } else {
+        result.records.resize(pixel_count);
+        candidate_records.copyToHost(
+            result.records.data(), result.records.size(), stream.get());
+    }
     download_timer.stop(stream.get());
 
     // Synchronization is required before the device buffers leave scope and
@@ -687,10 +802,16 @@ LevelCandidatesResult runHarrisLevelOnDevice(
     result.timing.nms_subpixel_ms = nms_timer.elapsedMilliseconds();
     result.timing.candidate_download_ms = download_timer.elapsedMilliseconds();
 
-    result.timing.candidate_count = 0;
-    for (const HarrisCandidateRecord& record : result.records) {
-        if (record.valid != 0) {
-            ++result.timing.candidate_count;
+    if (compact_candidates) {
+        result.timing.candidate_count = result.compact_records.size();
+        result.timing.candidate_records_downloaded = result.compact_records.size();
+    } else {
+        result.timing.candidate_records_downloaded = result.records.size();
+        result.timing.candidate_count = 0;
+        for (const HarrisCandidateRecord& record : result.records) {
+            if (record.valid != 0) {
+                ++result.timing.candidate_count;
+            }
         }
     }
     return result;
@@ -700,10 +821,16 @@ LevelCandidatesResult runHarrisLevelOnDevice(
 
 HarrisDetectionResultV1 runStage2HarrisDetectionV1(
     const DeviceGrayImage& preprocessed_gray,
-    CudaStream& stream) {
+    CudaStream& stream,
+    bool use_tiled_nms,
+    bool compact_candidates) {
     if (preprocessed_gray.empty()) {
         throw std::invalid_argument(
             "Stage 2 received an empty or inconsistent device grayscale image.");
+    }
+    if (compact_candidates && !use_tiled_nms) {
+        throw std::invalid_argument(
+            "Stage 2 compact-candidate mode requires the tiled NMS kernel.");
     }
 
     HarrisDetectionResultV1 output;
@@ -735,7 +862,8 @@ HarrisDetectionResultV1 runStage2HarrisDetectionV1(
             static_cast<std::size_t>(octave)];
 
         LevelCandidatesResult level_result =
-            runHarrisLevelOnDevice(*current_level, octave, stream);
+            runHarrisLevelOnDevice(
+                *current_level, octave, stream, use_tiled_nms, compact_candidates);
         output.timing.total_gpu_ms +=
             level_result.timing.sobel_products_ms +
             level_result.timing.harris_response_ms +
@@ -743,14 +871,23 @@ HarrisDetectionResultV1 runStage2HarrisDetectionV1(
             level_result.timing.nms_subpixel_ms +
             level_result.timing.candidate_download_ms;
 
-        if (quota > 0 && !level_result.records.empty()) {
+        if (quota > 0 &&
+            (!level_result.records.empty() || !level_result.compact_records.empty())) {
             const auto selection_start = std::chrono::steady_clock::now();
-            std::vector<stitch::Keypoint> level_keypoints =
-                selectCandidatesForLevelV0Policy(
+            std::vector<stitch::Keypoint> level_keypoints;
+            if (compact_candidates) {
+                level_keypoints = selectCompactedCandidatesForLevelV0Policy(
+                    level_result.compact_records,
+                    current_level->width(), current_level->height(),
+                    octave, current_scale, quota,
+                    scale_config.max_features_per_cell);
+            } else {
+                level_keypoints = selectCandidatesForLevelV0Policy(
                     level_result.records,
                     current_level->width(), current_level->height(),
                     octave, current_scale, quota,
                     scale_config.max_features_per_cell);
+            }
             all_keypoints.insert(all_keypoints.end(),
                                  level_keypoints.begin(), level_keypoints.end());
             const auto selection_end = std::chrono::steady_clock::now();
