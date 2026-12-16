@@ -82,7 +82,7 @@ Trong giai đoạn V1 chưa đủ sáu stage, có thể kiểm tra dispatcher v�
 ./build-cuda/panorama_stitcher left.jpg right.jpg panorama.jpg --version 1
 ```
 
-Lệnh kiểm tra này cố ý trả mã thoát `2` vì V1 chưa có full pipeline panorama. Sau V1.2, source đã có 8/24 kernel thuộc hai stage đầu; lệnh vẫn chỉ báo trạng thái backend/runtime/device và không tuyên bố đã tạo panorama GPU.
+Lệnh kiểm tra này cố ý trả mã thoát `2` vì V1 chưa có full pipeline panorama. Sau V1.3, source đã có 10/24 kernel thuộc ba stage đầu; lệnh vẫn chỉ báo trạng thái backend/runtime/device và không tuyên bố đã tạo panorama GPU.
 
 Một số tùy chọn:
 
@@ -193,7 +193,7 @@ python scripts/validate_synthetic_homography.py \
 - `include/stitch/`: kiểu dữ liệu, cấu hình và API công khai; `cuda_backend.hpp` là giao diện dispatcher không phụ thuộc CUDA header.
 - `src/`: implementation C++ của pipeline CPU V0.
 - `cuda_common/`: CUDA error handling, memory/image wrappers, stream/event, timing và runtime query dùng chung.
-- `cuda_v1/`: CUDA V1 types, điểm khởi tạo backend và các stage kernels. `Stage1V1.cu` hiện triển khai RGB-to-gray và Gaussian horizontal/vertical; các stage còn lại sẽ được bổ sung theo từng giai đoạn.
+- `cuda_v1/`: CUDA V1 types, điểm khởi tạo backend và các stage kernels. `Stage1V1.cu`, `Stage2V1.cu` và `Stage3V1.cu` lần lượt triển khai Preprocessing, Harris Detection và Description.
 - `scripts/`: chuẩn bị dataset, benchmark, tuning, kiểm tra dữ liệu và build CUDA Colab.
 - `tests/`: regression tests C++ và Python.
 - `REFERENCES.md`: tài liệu tham khảo cho các thuật toán được sử dụng.
@@ -203,8 +203,9 @@ python scripts/validate_synthetic_homography.py \
 - **V0:** CPU tuần tự Homography-only, là reference implementation. Phần thuật toán V0 không phụ thuộc CUDA.
 - **V1 Phase 0:** CUDA Foundation và version dispatcher đã được thêm trong backend riêng.
 - **V1.1 – Preprocessing:** đã implement ba kernel `rgbToGrayKernel`, `convHorizontalKernel` và `convVerticalKernel` trong `cuda_v1/src/Stage1V1.cu`. Input là ảnh RGB đã resize về working dimension; resize vẫn ở CPU. Kết quả grayscale được giữ trên device memory.
-- **V1.2 – Multi-scale Harris:** đã implement năm kernel mới trong `cuda_v1/src/Stage2V1.cu`: resampling sqrt(2), Sobel products, Harris response, block maximum reduction, NMS và subpixel refinement. Tổng cộng 8/24 kernel thuộc 2/6 stage.
-- **V1 tổng thể:** chưa hoàn thành; chưa thể tạo panorama V1 cho đến khi các Stage 3–6 được implement và tích hợp. Không được dùng trạng thái V1.2 để báo cáo full-pipeline benchmark.
+- **V1.2 – Multi-scale Harris:** đã implement năm kernel mới trong `cuda_v1/src/Stage2V1.cu`: resampling sqrt(2), Sobel products, Harris response, block maximum reduction, NMS và subpixel refinement. Tổng cộng tại mốc V1.2 là 8/24 kernel thuộc 2/6 stage.
+- **V1.3 – Description:** đã implement `describeKeypointsKernel` và `gatherValidKernel` trong `cuda_v1/src/Stage3V1.cu`. Kernel đầu tạo orientation histogram 36 bins, smoothing sáu lượt, descriptor 4×4×8 với bilinear gradient sampling và trilinear interpolation, sau đó RootSIFT normalization. Kernel thứ hai compact descriptor hợp lệ theo thứ tự keypoint ổn định và ánh xạ tọa độ/scale từ working image về native image như V0. Descriptor 128D tiếp tục nằm trên GPU; CPU chỉ nhận validity flags và keypoint metadata nhỏ. Tổng cộng 10/24 kernel thuộc 3/6 stage.
+- **V1 tổng thể:** chưa hoàn thành; chưa thể tạo panorama V1 cho đến khi các Stage 4–6 được implement và tích hợp. Không được dùng trạng thái V1.3 để báo cáo full-pipeline benchmark.
 
 Mọi benchmark V0 phải build với `STITCH_ENABLE_CUDA=OFF` hoặc dùng executable CPU-only để giữ baseline độc lập.
 
@@ -281,3 +282,35 @@ Sau NMS, GPU ghi candidate record cố định theo từng pixel (normalized res
 Để kiểm chứng trên Colab T4, so sánh từng scale image, gradient products, Harris response, global max, candidate count/coordinates/offsets và danh sách keypoint cuối. Có thể tạo build numerical-check với `-DSTITCH_CUDA_DISABLE_FMAD=ON`; benchmark hiệu năng không mặc định bật cờ này.
 
 **Trạng thái V1.2:** 8/24 kernel, 2/6 stage đã có source implementation. Môi trường tạo package không có `nvcc`/GPU nên CUDA compilation, runtime, sanitizer và numerical parity thực tế vẫn phải xác nhận trên Colab T4.
+
+
+## 14. CUDA V1.3 – Description
+
+Stage 3 bổ sung đúng hai kernel trong kiến trúc 24 kernel:
+
+| Kernel | CUDA mapping | Công việc |
+|---|---|---|
+| `describeKeypointsKernel` | Một thread/keypoint | Orientation histogram 36 bins, sáu smoothing passes, dominant orientation, descriptor 4×4×8 và RootSIFT |
+| `gatherValidKernel` | Một thread/descriptor hợp lệ | Stable compaction, giữ thứ tự keypoint đầu vào và mapping keypoint từ working coordinates sang native coordinates |
+
+### Hành vi V0 được giữ lại
+
+- Descriptor gradient sử dụng central difference tại tọa độ subpixel; mỗi mẫu gradient lấy bằng bilinear interpolation. Không sử dụng Sobel 3×3 của Harris detector.
+- Dominant orientation lấy mẫu vùng hỗ trợ bán kính `8 × scale`, Gaussian sigma `5 × scale`, histogram 36 bins và nội suy tuyến tính giữa hai bin góc kề nhau.
+- Orientation histogram được làm mượt đúng sáu lượt bằng bộ lọc vòng `[0.25, 0.50, 0.25]`.
+- Với cấu hình hiện tại, chỉ một dominant orientation được giữ cho mỗi keypoint; multi-orientation assignment và affine shape adaptation đều đang disabled trong `config.hpp`.
+- Descriptor lấy mẫu theo lưới 16×16; histogram 4×4 spatial cells × 8 orientation bins tạo 128 phần tử. Nội suy không gian và góc được thực hiện theo đúng vòng lặp của V0.
+- RootSIFT thực hiện L1 normalization, square root từng phần tử rồi L2 normalization; các tổng norm dùng double accumulator và descriptor suy biến bị loại.
+- Sau khi mô tả, keypoint x/y được map sang native pixel-center coordinates; scale được nhân với geometric scale support như `mapFeaturesToNativeResolution()` trong V0.
+
+### Stable valid-descriptor compaction
+
+Kernel `describeKeypointsKernel` ghi một descriptor record cố định cho mỗi keypoint cùng một validity flag. CPU tải về duy nhất một integer flag/keypoint và quét theo thứ tự tăng dần để tạo `valid_indices`. Kernel `gatherValidKernel` dùng danh sách này để compact descriptor trên GPU. Cách làm giữ đúng thứ tự mà vector `features` của V0 được tạo ra; không dùng atomic compaction vì thứ tự ghi atomic không xác định. Descriptor 128D không được copy về CPU. Chỉ keypoint metadata sau compaction được tải về để phục vụ host bookkeeping ở các stage sau.
+
+### Giới hạn và kiểm chứng
+
+V1.3 triển khai đúng hai cờ cấu hình đang hoạt động trong V0: `use_multi_orientation_assignment=false` và `use_affine_shape_adaptation=false`. Host wrapper chủ động từ chối cấu hình khác thay vì âm thầm chạy một thuật toán thiếu tính năng. Một CUDA thread tuần tự tính toàn bộ histogram/descriptor của một keypoint để giữ code Basic CUDA dễ kiểm tra; đây có thể là bottleneck do local arrays và công việc tuần tự, cần profiling trước khi chọn tối ưu V2/V3.
+
+Trên Colab Tesla T4 cần đối chiếu: số descriptor hợp lệ, keypoint ID/order, dominant orientation, từng giá trị descriptor 128D, RootSIFT norm, keypoint native coordinates và scale. Dùng build numerical-check với `-DSTITCH_CUDA_DISABLE_FMAD=ON` để giảm một nguồn sai khác floating-point. Môi trường tạo package không có `nvcc`/GPU nên CUDA compilation, runtime, Compute Sanitizer và numerical parity thực tế chưa được xác nhận ở đây.
+
+**Trạng thái sau V1.3:** 10/24 kernel, 3/6 stage có source implementation; chưa có full V1 panorama và chưa có benchmark V1 hợp lệ.

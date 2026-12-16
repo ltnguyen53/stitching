@@ -155,9 +155,9 @@ int main(int argc, char** argv) {
             }
             std::cout << "CUDA_FOUNDATION_STATUS: "
                       << (cuda_status.foundation_ready ? "READY" : "NOT_READY") << '\n'
-                      << "V1_IMPLEMENTED_KERNELS: 8/24\n"
-                      << "V1_IMPLEMENTED_STAGES: 2/6 (PREPROCESSING, HARRIS DETECTION; STAGE APIS NOT YET INTEGRATED IN CLI)\n"
-                      << "V1_PIPELINE_STATUS: INCOMPLETE_PHASE_1_2\n"
+                      << "V1_IMPLEMENTED_KERNELS: 10/24\n"
+                      << "V1_IMPLEMENTED_STAGES: 3/6 (PREPROCESSING, HARRIS DETECTION, DESCRIPTION; STAGE APIS NOT YET INTEGRATED IN CLI)\n"
+                      << "V1_PIPELINE_STATUS: INCOMPLETE_PHASE_1_3\n"
                       << "CUDA_STATUS_MESSAGE: " << cuda_status.message << '\n';
             return 2; // Intentionally non-zero: the full six-stage V1 panorama is not ready.
         }
