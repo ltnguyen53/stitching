@@ -24,7 +24,7 @@
 
 ## 3. Yêu cầu môi trường
 
-- CMake 3.16 trở lên.
+- CMake 3.18 trở lên.
 - Trình biên dịch hỗ trợ C++17.
 - Thư viện JPEG.
 - Python 3 (chỉ cần cho benchmark và các script dữ liệu).
@@ -38,6 +38,8 @@ python -m pip install -r requirements.txt
 
 ## 4. Build
 
+### 4.1. CPU-only build (V0, mặc định)
+
 Từ thư mục gốc của project:
 
 ```bash
@@ -46,13 +48,41 @@ cmake --build build --config Release -j
 ctest --test-dir build --output-on-failure
 ```
 
-Executable được tạo tại `build/panorama_stitcher` trên Linux. Trên Windows, executable thường nằm trong `build/Release/panorama_stitcher.exe`.
+`STITCH_ENABLE_CUDA` mặc định là `OFF`. Cấu hình này không cần CUDA Toolkit, không link CUDA runtime và giữ V0 chạy độc lập.
+
+### 4.2. CUDA-enabled build (nền tảng V1)
+
+Yêu cầu NVIDIA CUDA Toolkit (`nvcc`), NVIDIA driver tương thích và CMake 3.18 trở lên. Colab Tesla T4 dùng Compute Capability 7.5 (`sm_75`).
+
+```bash
+cmake -S . -B build-cuda \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DBUILD_TESTING=ON \
+  -DSTITCH_ENABLE_CUDA=ON \
+  -DSTITCH_CUDA_ARCHITECTURES=75
+cmake --build build-cuda --parallel
+ctest --test-dir build-cuda --output-on-failure
+```
+
+Có thể dùng script `scripts/build_cuda_colab.sh` trên Google Colab T4 để thực hiện các bước trên.
+
+**Lưu ý trạng thái:** Phase 0 mới cung cấp CUDA Foundation (runtime/device detection, error handling, memory/image wrappers, stream/event và timing utilities). `--version 1` hiện chỉ kiểm tra nền tảng CUDA và báo `NOT_IMPLEMENTED_PHASE_0`; chưa tạo panorama và không fallback sang CPU V0. Các kernel và pipeline V1 sẽ được thêm ở những giai đoạn tiếp theo.
+
+Executable được tạo tại `build/panorama_stitcher` hoặc `build-cuda/panorama_stitcher` trên Linux. Trên Windows, executable thường nằm trong thư mục cấu hình tương ứng.
 
 ## 5. Chạy ghép ảnh
 
 ```bash
 ./build/panorama_stitcher left.jpg right.jpg panorama.jpg --version 0
 ```
+
+Trong Phase 0, có thể kiểm tra dispatcher và trạng thái CUDA bằng:
+
+```bash
+./build-cuda/panorama_stitcher left.jpg right.jpg panorama.jpg --version 1
+```
+
+Lệnh kiểm tra này cố ý trả mã thoát `2` vì V1 chưa có các kernel xử lý panorama ở Phase 0. Nó in rõ CUDA backend đã được build hay chưa, runtime có nhìn thấy GPU hay không và thông tin thiết bị nếu có.
 
 Một số tùy chọn:
 
@@ -160,15 +190,21 @@ python scripts/validate_synthetic_homography.py \
 
 ## 10. Cấu trúc thư mục
 
-- `include/stitch/`: kiểu dữ liệu, cấu hình và API công khai.
-- `src/`: implementation C++ của pipeline.
-- `scripts/`: chuẩn bị dataset, benchmark, tuning và kiểm tra dữ liệu tổng hợp.
+- `include/stitch/`: kiểu dữ liệu, cấu hình và API công khai; `cuda_backend.hpp` là giao diện dispatcher không phụ thuộc CUDA header.
+- `src/`: implementation C++ của pipeline CPU V0.
+- `cuda_common/`: CUDA error handling, memory/image wrappers, stream/event, timing và runtime query dùng chung.
+- `cuda_v1/`: CUDA V1 types và điểm khởi tạo pipeline V1; các stage kernels sẽ được bổ sung tại đây.
+- `scripts/`: chuẩn bị dataset, benchmark, tuning, kiểm tra dữ liệu và build CUDA Colab.
 - `tests/`: regression tests C++ và Python.
 - `REFERENCES.md`: tài liệu tham khảo cho các thuật toán được sử dụng.
 
 ## 11. Phạm vi phiên bản
 
-Source này là phiên bản CPU tuần tự Homography-only. Không có backend CUDA trong project này. Mọi thông tin về quy trình, tham số và benchmark trong tài liệu được mô tả theo đúng source code đi kèm.
+- **V0:** CPU tuần tự Homography-only, là reference implementation. Phần thuật toán V0 không phụ thuộc CUDA.
+- **V1 Phase 0:** CUDA Foundation và version dispatcher đã được thêm trong backend riêng. Chưa có kernel xử lý sáu stage và chưa tạo panorama.
+- **V1 các giai đoạn tiếp theo:** sẽ bổ sung kernel theo từng stage; không thay đổi thuật toán và tham số V0.
+
+Mọi benchmark V0 phải build với `STITCH_ENABLE_CUDA=OFF` hoặc dùng executable CPU-only để giữ baseline độc lập.
 
 
 ## Ablation controls for V0 report

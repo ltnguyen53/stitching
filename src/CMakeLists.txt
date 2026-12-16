@@ -1,12 +1,20 @@
-cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 3.18)
 project(PanoramaStitchingHomographyOnly LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+option(STITCH_ENABLE_CUDA "Build the optional CUDA backend" OFF)
+set(STITCH_CUDA_ARCHITECTURES "75" CACHE STRING
+    "CUDA GPU architectures to compile for (Colab Tesla T4 uses 75)")
+
 find_package(JPEG REQUIRED)
 
+# -----------------------------------------------------------------------------
+# CPU V0: keep this target independent of CUDA so the reference implementation
+# remains buildable on machines without the NVIDIA Toolkit or a CUDA GPU.
+# -----------------------------------------------------------------------------
 add_library(stitching_core STATIC
     src/image_io.cpp
     src/resample.cpp
@@ -24,17 +32,82 @@ add_library(stitching_core STATIC
 target_include_directories(stitching_core PUBLIC include)
 target_link_libraries(stitching_core PUBLIC JPEG::JPEG)
 
+# -----------------------------------------------------------------------------
+# CUDA common layer and V1 backend entry point.
+# The CPU-only stubs expose the same C++ API, but do not include CUDA headers
+# or link CUDA runtime libraries.
+# -----------------------------------------------------------------------------
+if(STITCH_ENABLE_CUDA)
+    enable_language(CUDA)
+    find_package(CUDAToolkit REQUIRED)
+
+    add_library(stitch_cuda_common STATIC
+        cuda_common/src/cuda_runtime.cu
+    )
+    target_include_directories(stitch_cuda_common PUBLIC
+        include
+        cuda_common/include
+    )
+    target_link_libraries(stitch_cuda_common PUBLIC CUDA::cudart)
+    set_target_properties(stitch_cuda_common PROPERTIES
+        CUDA_STANDARD 17
+        CUDA_STANDARD_REQUIRED ON
+        CUDA_ARCHITECTURES "${STITCH_CUDA_ARCHITECTURES}"
+        POSITION_INDEPENDENT_CODE ON
+    )
+
+    add_library(stitch_cuda_v1 STATIC
+        cuda_v1/src/cuda_pipeline.cu
+    )
+    target_include_directories(stitch_cuda_v1 PUBLIC
+        include
+        cuda_common/include
+        cuda_v1/include
+    )
+    target_link_libraries(stitch_cuda_v1 PUBLIC
+        stitch_cuda_common
+        CUDA::cudart
+    )
+    set_target_properties(stitch_cuda_v1 PROPERTIES
+        CUDA_STANDARD 17
+        CUDA_STANDARD_REQUIRED ON
+        CUDA_ARCHITECTURES "${STITCH_CUDA_ARCHITECTURES}"
+        POSITION_INDEPENDENT_CODE ON
+    )
+
+    target_compile_definitions(stitch_cuda_common PUBLIC STITCH_ENABLE_CUDA=1)
+    target_compile_definitions(stitch_cuda_v1 PUBLIC STITCH_ENABLE_CUDA=1)
+else()
+    add_library(stitch_cuda_common STATIC
+        cuda_common/src/cuda_runtime_stub.cpp
+    )
+    target_include_directories(stitch_cuda_common PUBLIC include)
+
+    add_library(stitch_cuda_v1 STATIC
+        cuda_v1/src/cuda_pipeline_stub.cpp
+    )
+    target_include_directories(stitch_cuda_v1 PUBLIC include)
+    target_link_libraries(stitch_cuda_v1 PUBLIC stitch_cuda_common)
+endif()
+
+# The executable owns dispatch only. The numerical CPU implementation stays in
+# stitching_core; CUDA V1 is isolated behind the stable stitch_cuda_v1 API.
 add_executable(panorama_stitcher src/main.cpp)
-target_link_libraries(panorama_stitcher PRIVATE stitching_core)
+target_link_libraries(panorama_stitcher PRIVATE
+    stitching_core
+    stitch_cuda_v1
+)
 
 if(MSVC)
     target_compile_options(stitching_core PRIVATE /W4)
     target_compile_options(panorama_stitcher PRIVATE /W4)
 else()
-    target_compile_options(stitching_core PRIVATE -Wall -Wextra -Wpedantic -O3)
-    target_compile_options(panorama_stitcher PRIVATE -Wall -Wextra -Wpedantic -O3)
+    target_compile_options(stitching_core PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(panorama_stitcher PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
+# CUDA is deliberately not required by CPU V0 regression tests. There is no
+# separate CUDA smoke-test executable; --version 1 is the user-facing entry point.
 include(CTest)
 if(BUILD_TESTING)
     add_executable(test_homography tests/test_homography.cpp src/homography.cpp)

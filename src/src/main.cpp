@@ -1,5 +1,6 @@
 // CLI for the sequential CPU Homography-only panorama pipeline.
 #include "stitch/config.hpp"
+#include "stitch/cuda_backend.hpp"
 #include "stitch/image_io.hpp"
 #include "stitch/pipeline.hpp"
 
@@ -30,12 +31,13 @@ struct ProgramOptions {
 
 void printUsage(const char* program_name) {
     std::cout << "USAGE:\n  " << program_name
-              << " <left_image_path.jpg> <right_image_path.jpg> <panorama_path.jpg> --version 0"
+              << " <left_image_path.jpg> <right_image_path.jpg> <panorama_path.jpg> --version 0|1"
               << " [--runs N] [--working-dimension PX] [--validation-offset N]"
               << " [--reference-image left|right] [--strict-quality]\n"
               << " [--disable-exposure-compensation] [--disable-seam-finding]"
               << " [--disable-multiband-blending]\n\n"
-              << "Sequential CPU Homography-only implementation using one global projective transform.\n"
+              << "Version 0: sequential CPU Homography-only reference implementation.\n"
+              << "Version 1: optional CUDA backend (foundation only during Phase 0).\n"
               << "Pipeline: resize -> preprocess -> Harris features -> 128D RootSIFT descriptors -> "
               << "matching -> spatial validation split -> Homography RANSAC/validation -> "
               << "projective warp -> exposure compensation -> seam finding -> multi-band blending -> crop.\n";
@@ -54,7 +56,7 @@ ProgramOptions parseArguments(int argc, char** argv) {
     }
     if (argc < 5) {
         printUsage(argv[0]);
-        throw std::runtime_error("Provide the LEFT image path, RIGHT image path, panorama output path, and --version 0.");
+        throw std::runtime_error("Provide the LEFT image path, RIGHT image path, panorama output path, and --version 0|1.");
     }
 
     ProgramOptions options;
@@ -83,8 +85,8 @@ ProgramOptions parseArguments(int argc, char** argv) {
         }
     }
 
-    if (options.version != 0)
-        throw std::runtime_error("Only the compatibility selector --version 0 is supported.");
+    if (options.version != 0 && options.version != 1)
+        throw std::runtime_error("--version accepts only 0 (CPU V0) or 1 (CUDA V1).");
     if (options.runs < 1) throw std::runtime_error("--runs must be at least 1.");
     if (options.working_dimension < 256 || options.working_dimension > 8192)
         throw std::runtime_error("--working-dimension must be in the range [256, 8192].");
@@ -120,6 +122,44 @@ const char* qualityStatusLabel(const std::string& status) {
 int main(int argc, char** argv) {
     try {
         const ProgramOptions options = parseArguments(argc, argv);
+
+        // Version 1 is routed through a CUDA-only backend API. During Phase 0,
+        // this entry point verifies the build/runtime/device foundation and then
+        // reports that the panorama kernels are not implemented yet. It never
+        // falls back to CPU V0 while claiming to run CUDA.
+        if (options.version == 1) {
+            const stitch::CudaFoundationStatus cuda_status =
+                stitch::initializeCudaV1Foundation();
+            const stitch::CudaRuntimeInfo& runtime = cuda_status.runtime;
+
+            std::cout << "PROGRAM: Panorama stitching - CUDA V1 foundation\n"
+                      << "VERSION: 1\n"
+                      << "CUDA_BACKEND_COMPILED: " << (runtime.backend_compiled ? "YES" : "NO") << '\n'
+                      << "CUDA_RUNTIME_AVAILABLE: " << (runtime.runtime_available ? "YES" : "NO") << '\n'
+                      << "CUDA_DEVICE_COUNT: " << runtime.device_count << '\n';
+
+            if (runtime.runtime_available) {
+                std::cout << "CUDA_DEVICE_ORDINAL: " << runtime.device_ordinal << '\n'
+                          << "CUDA_DEVICE_NAME: " << runtime.device_name << '\n'
+                          << "CUDA_COMPUTE_CAPABILITY: "
+                          << runtime.compute_capability_major << '.'
+                          << runtime.compute_capability_minor << '\n'
+                          << "CUDA_RUNTIME_VERSION: " << runtime.runtime_version << '\n'
+                          << "CUDA_DRIVER_VERSION: " << runtime.driver_version << '\n'
+                          << "CUDA_TOTAL_MEMORY_BYTES: " << runtime.total_memory_bytes << '\n'
+                          << "CUDA_FREE_MEMORY_BYTES: " << runtime.free_memory_bytes << '\n';
+            }
+
+            if (!runtime.error_message.empty()) {
+                std::cout << "CUDA_DIAGNOSTIC: " << runtime.error_message << '\n';
+            }
+            std::cout << "CUDA_FOUNDATION_STATUS: "
+                      << (cuda_status.foundation_ready ? "READY" : "NOT_READY") << '\n'
+                      << "V1_PIPELINE_STATUS: NOT_IMPLEMENTED_PHASE_0\n"
+                      << "CUDA_STATUS_MESSAGE: " << cuda_status.message << '\n';
+            return 2; // Intentionally non-zero: no panorama is produced in Phase 0.
+        }
+
         const stitch::Image left = stitch::loadJpeg(options.left_image_path);
         const stitch::Image right = stitch::loadJpeg(options.right_image_path);
         const bool use_left_as_reference = options.reference_image == "left";
