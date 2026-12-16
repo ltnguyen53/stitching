@@ -66,7 +66,7 @@ ctest --test-dir build-cuda --output-on-failure
 
 Có thể dùng script `scripts/build_cuda_colab.sh` trên Google Colab T4 để thực hiện các bước trên.
 
-**Lưu ý trạng thái:** CUDA V1 hiện đã có CUDA Foundation, Stage 1 Preprocessing và Stage 2 Multi-scale Harris Detection ở dạng các API/kernel theo stage. Tuy nhiên, CLI `--version 1` vẫn chưa chạy full panorama vì các stage Description, Matching, Homography và Warp/Blend chưa được implement/tích hợp. Lựa chọn V1 không fallback sang CPU V0.
+**Lưu ý trạng thái:** CUDA V1 hiện có CUDA Foundation và các API/kernel stage-level cho Stage 1 Preprocessing, Stage 2 Harris, Stage 3 Description, Stage 4 Matching và Stage 5 Homography. Stage 6 Warp/Blend và tích hợp full pipeline chưa hoàn thành. Lựa chọn V1 không fallback sang CPU V0.
 
 Executable được tạo tại `build/panorama_stitcher` hoặc `build-cuda/panorama_stitcher` trên Linux. Trên Windows, executable thường nằm trong thư mục cấu hình tương ứng.
 
@@ -82,7 +82,7 @@ Trong giai đoạn V1 chưa đủ sáu stage, có thể kiểm tra dispatcher v�
 ./build-cuda/panorama_stitcher left.jpg right.jpg panorama.jpg --version 1
 ```
 
-Lệnh kiểm tra này cố ý trả mã thoát `2` vì V1 chưa có full pipeline panorama. Sau V1.3, source đã có 10/24 kernel thuộc ba stage đầu; lệnh vẫn chỉ báo trạng thái backend/runtime/device và không tuyên bố đã tạo panorama GPU.
+Lệnh kiểm tra này cố ý trả mã thoát `2` vì V1 chưa có full pipeline panorama. Sau V1.5, source đã có 13/24 kernel thuộc năm stage đầu; lệnh vẫn chỉ báo trạng thái backend/runtime/device và không tuyên bố đã tạo panorama GPU.
 
 Một số tùy chọn:
 
@@ -193,7 +193,7 @@ python scripts/validate_synthetic_homography.py \
 - `include/stitch/`: kiểu dữ liệu, cấu hình và API công khai; `cuda_backend.hpp` là giao diện dispatcher không phụ thuộc CUDA header.
 - `src/`: implementation C++ của pipeline CPU V0.
 - `cuda_common/`: CUDA error handling, memory/image wrappers, stream/event, timing và runtime query dùng chung.
-- `cuda_v1/`: CUDA V1 types, điểm khởi tạo backend và các stage kernels. `Stage1V1.cu`, `Stage2V1.cu` và `Stage3V1.cu` lần lượt triển khai Preprocessing, Harris Detection và Description.
+- `cuda_v1/`: CUDA V1 types, điểm khởi tạo backend và các stage kernels. `Stage1V1.cu` đến `Stage5V1.cu` triển khai Preprocessing, Harris Detection, Description, Matching và Homography; `Stage5HomographyPolicy.cpp` giữ sample scheduling và refit policy CPU có thể kiểm thử độc lập.
 - `scripts/`: chuẩn bị dataset, benchmark, tuning, kiểm tra dữ liệu và build CUDA Colab.
 - `tests/`: regression tests C++ và Python.
 - `REFERENCES.md`: tài liệu tham khảo cho các thuật toán được sử dụng.
@@ -204,8 +204,10 @@ python scripts/validate_synthetic_homography.py \
 - **V1 Phase 0:** CUDA Foundation và version dispatcher đã được thêm trong backend riêng.
 - **V1.1 – Preprocessing:** đã implement ba kernel `rgbToGrayKernel`, `convHorizontalKernel` và `convVerticalKernel` trong `cuda_v1/src/Stage1V1.cu`. Input là ảnh RGB đã resize về working dimension; resize vẫn ở CPU. Kết quả grayscale được giữ trên device memory.
 - **V1.2 – Multi-scale Harris:** đã implement năm kernel mới trong `cuda_v1/src/Stage2V1.cu`: resampling sqrt(2), Sobel products, Harris response, block maximum reduction, NMS và subpixel refinement. Tổng cộng tại mốc V1.2 là 8/24 kernel thuộc 2/6 stage.
-- **V1.3 – Description:** đã implement `describeKeypointsKernel` và `gatherValidKernel` trong `cuda_v1/src/Stage3V1.cu`. Kernel đầu tạo orientation histogram 36 bins, smoothing sáu lượt, descriptor 4×4×8 với bilinear gradient sampling và trilinear interpolation, sau đó RootSIFT normalization. Kernel thứ hai compact descriptor hợp lệ theo thứ tự keypoint ổn định và ánh xạ tọa độ/scale từ working image về native image như V0. Descriptor 128D tiếp tục nằm trên GPU; CPU chỉ nhận validity flags và keypoint metadata nhỏ. Tổng cộng 10/24 kernel thuộc 3/6 stage.
-- **V1 tổng thể:** chưa hoàn thành; chưa thể tạo panorama V1 cho đến khi các Stage 4–6 được implement và tích hợp. Không được dùng trạng thái V1.3 để báo cáo full-pipeline benchmark.
+- **V1.3 – Description:** đã implement `describeKeypointsKernel` và `gatherValidKernel` trong `cuda_v1/src/Stage3V1.cu`. Descriptor 128D tiếp tục nằm trên GPU; CPU chỉ nhận validity flags và keypoint metadata nhỏ.
+- **V1.4 – Matching:** đã implement `pairwiseDistanceKernel` và `nearestTwoKernel` trong `cuda_v1/src/Stage4V1.cu`; CPU giữ ratio, mutual, stable ordering và physical-keypoint duplicate policy.
+- **V1.5 – Homography:** đã implement `ransacFitScoreKernel` trong `cuda_v1/src/Stage5V1.cu`. Một thread xử lý một hypothesis gồm normalized DLT, Jacobi 9×9, inverse và symmetric transfer error. CPU giữ deterministic sample generation, spatial support, best-model selection, adaptive stopping và hai lần refit. Input phải là training matches, không có hold-out matches.
+- **V1 tổng thể:** chưa hoàn thành; chưa có full CUDA panorama cho đến khi Stage 6 được triển khai và sáu stage được tích hợp. Không được dùng timing stage-level làm full-pipeline benchmark.
 
 Mọi benchmark V0 phải build với `STITCH_ENABLE_CUDA=OFF` hoặc dùng executable CPU-only để giữ baseline độc lập.
 
@@ -313,12 +315,34 @@ V1.3 triển khai đúng hai cờ cấu hình đang hoạt động trong V0: `us
 
 Trên Colab Tesla T4 cần đối chiếu: số descriptor hợp lệ, keypoint ID/order, dominant orientation, từng giá trị descriptor 128D, RootSIFT norm, keypoint native coordinates và scale. Dùng build numerical-check với `-DSTITCH_CUDA_DISABLE_FMAD=ON` để giảm một nguồn sai khác floating-point. Môi trường tạo package không có `nvcc`/GPU nên CUDA compilation, runtime, Compute Sanitizer và numerical parity thực tế chưa được xác nhận ở đây.
 
-**Trạng thái sau V1.3:** 10/24 kernel, 3/6 stage có source implementation; chưa có full V1 panorama và chưa có benchmark V1 hợp lệ.
+**Trạng thái tại mốc V1.3 (lịch sử):** 10/24 kernel, 3/6 stage có source implementation. Trạng thái mới nhất sau V1.5 được ghi ở phần CUDA V1 progress bên dưới.
 
 ## CUDA V1 progress
 
-The current source contains Basic CUDA kernel implementations for Stage 1 (Preprocessing), Stage 2 (Harris Detection), Stage 3 (Description), and Stage 4 (Matching): 12 of the planned 24 kernels across four of the six pipeline stages. The full V1 panorama path is not integrated until Stages 5 and 6 are implemented. Stage 4's ratio test, mutual check, stable match ordering, and physical-duplicate filtering remain CPU-side by design.
+The current source contains 13 of the planned 24 Basic CUDA kernels across Stages 1–5. Stage 6 (Warping and Blending) and full-pipeline integration remain incomplete. Stage 4 ratio/mutual policy and Stage 5 RANSAC sampling, best-model control, adaptive stopping and final refits remain CPU-side by design.
 
 ### V1.4 Matching details
 
 Stage 4 is implemented with `pairwiseDistanceKernel` and `nearestTwoKernel`. The latter is launched in both directions. CPU post-processing retains the exact ratio/mutual/sorting/physical-identity policy. The V1 pairwise kernel computes the full matrix (about 61 MiB at 4000×4000 features), whereas V0 uses dynamic early abandonment; the nearest-two outputs are designed to remain equivalent, but early-abandon counters are not comparable. CUDA compilation/runtime verification remains pending until a Colab Tesla T4 environment is used.
+
+### V1.5 – Homography Estimation
+
+Stage 5 adds the CUDA kernel `ransacFitScoreKernel`: one thread performs one
+complete RANSAC hypothesis, including Hartley-normalized DLT, the Jacobi 9x9
+smallest-eigenvector solve, homography denormalization/inversion, and symmetric
+transfer-error scoring. A packed inlier bitset accompanies each hypothesis so
+the host can recover the winning consensus without repeating the full scoring
+operation.
+
+CPU code retains deterministic sample generation (`std::mt19937`, seed
+20261103), PROSAC-like pool growth, both-image spatial support checks, ordered
+best-model selection, adaptive stopping, and the two final normalized-DLT
+refits. The input to Stage 5 must be the training-match set only; the spatial
+hold-out set must remain excluded from fitting.
+
+The current Basic CUDA launch computes up to 3000 hypotheses in one wide batch.
+The CPU applies the V0 adaptive stopping limit while consuming results in
+iteration order, but GPU calculations beyond that selected prefix may already
+have run. This limitation is explicit and should be profiled before designing
+a later streamed/batched optimization. CUDA execution and numerical parity
+remain unverified until a Colab Tesla T4 run.

@@ -43,6 +43,31 @@ struct DeviceNearestTwo {
     float second_squared;
 };
 
+// Double-precision point records used by the small geometric estimation stage.
+struct DevicePoint2 {
+    double x;
+    double y;
+};
+
+// One deterministic four-correspondence RANSAC sample prepared by the CPU.
+// Invalid spatial-support samples are still represented so iteration numbering
+// and the mt19937 sequence remain identical to the sequential V0 loop.
+struct DeviceRansacSample {
+    int indices[4];
+    int pool_size;
+    int iteration;
+    int valid;
+};
+
+// One hypothesis result. The matching inlier bitset is stored in a separate
+// batch buffer, with ceil(correspondence_count / 32) words per hypothesis.
+struct DeviceHypothesisResult {
+    double homography[9];
+    double squared_error;
+    int inlier_count;
+    int valid;
+};
+
 struct DeviceHomography {
     double values[9];
 };
@@ -64,6 +89,12 @@ static_assert(std::is_trivially_copyable<DeviceMatch>::value,
               "DeviceMatch must remain trivially copyable.");
 static_assert(std::is_trivially_copyable<DeviceNearestTwo>::value,
               "DeviceNearestTwo must remain trivially copyable.");
+static_assert(std::is_trivially_copyable<DevicePoint2>::value,
+              "DevicePoint2 must remain trivially copyable.");
+static_assert(std::is_trivially_copyable<DeviceRansacSample>::value,
+              "DeviceRansacSample must remain trivially copyable.");
+static_assert(std::is_trivially_copyable<DeviceHypothesisResult>::value,
+              "DeviceHypothesisResult must remain trivially copyable.");
 static_assert(std::is_trivially_copyable<DeviceHomography>::value,
               "DeviceHomography must remain trivially copyable.");
 static_assert(std::is_trivially_copyable<DeviceStageTiming>::value,

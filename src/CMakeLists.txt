@@ -65,6 +65,8 @@ if(STITCH_ENABLE_CUDA)
         cuda_v1/src/Stage3V1.cu
         cuda_v1/src/Stage4V1.cu
         cuda_v1/src/Stage4MatchingPolicy.cpp
+        cuda_v1/src/Stage5V1.cu
+        cuda_v1/src/Stage5HomographyPolicy.cpp
     )
     target_include_directories(stitch_cuda_v1 PUBLIC
         include
@@ -99,6 +101,7 @@ else()
     add_library(stitch_cuda_v1 STATIC
         cuda_v1/src/cuda_pipeline_stub.cpp
         cuda_v1/src/Stage4MatchingPolicy.cpp
+        cuda_v1/src/Stage5HomographyPolicy.cpp
     )
     target_include_directories(stitch_cuda_v1 PUBLIC include cuda_v1/include)
     target_link_libraries(stitch_cuda_v1 PUBLIC stitch_cuda_common)
@@ -161,6 +164,12 @@ if(BUILD_TESTING)
     add_executable(test_quality_gate tests/test_quality_gate.cpp src/quality.cpp)
     target_include_directories(test_quality_gate PRIVATE include)
     add_test(NAME homography_quality_gate COMMAND test_quality_gate)
+
+    add_executable(test_stage5_homography_policy
+        tests/test_stage5_homography_policy.cpp
+        cuda_v1/src/Stage5HomographyPolicy.cpp)
+    target_include_directories(test_stage5_homography_policy PRIVATE include cuda_v1/include)
+    add_test(NAME cuda_v1_stage5_homography_host_policy COMMAND test_stage5_homography_policy)
 
     add_executable(test_homography_validation
         tests/test_homography_validation.cpp src/homography.cpp)

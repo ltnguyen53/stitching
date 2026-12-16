@@ -14,6 +14,16 @@ implemented stage APIs are:
   compaction to preserve V0 feature ordering, and downloads only compact
   keypoint metadata. The current V0 configuration disables multi-orientation
   assignment and affine shape adaptation; V1.3 follows those active settings.
+- Stage 4: `runStage4MatchingV1()` in `src/Stage4V1.cu`. GPU kernels compute
+  the full pairwise squared-L2 matrix and bidirectional nearest-two records;
+  CPU finalization applies ratio, mutual, stable ordering and physical-keypoint
+  duplicate policy.
+- Stage 5: `runStage5HomographyV1()` in `src/Stage5V1.cu`. One CUDA thread
+  fits and scores one RANSAC hypothesis using Hartley-normalized DLT, a Jacobi
+  9x9 eigensolver, matrix inversion and symmetric transfer error. CPU policy
+  prepares the deterministic PROSAC-like sample sequence, checks spatial
+  support, chooses the best hypothesis in iteration order, applies adaptive
+  stopping to the selected prefix, and performs the two final inlier refits.
 
 Stage 2 reuses Stage 1's separable convolution kernels for the fixed five-tap
 Gaussian blur in V0's scale-space construction. Its host-side candidate sorting,
@@ -52,3 +62,39 @@ The Stage 3 device feature record includes the feature's source `keypoint_id`. S
 After the two nearest-two CUDA scans, only two arrays of `DeviceNearestTwo` records are copied to the host (one record per feature in each image). At 4000 features per side this is metadata-scale transfer, not a descriptor transfer. The pairwise distance matrix is released after the two directional scans; the original 128-D device descriptors remain owned by the Stage 3 result.
 
 The host finalizer preserves V0's strict tie comparisons and early return when either feature array contains fewer than two entries. Its dedicated CPU unit test compares the final match identities and ordering with V0's reference test cases, including duplicate physical-keypoint identities. The CUDA kernels themselves still require an actual CUDA build and execution on the target GPU.
+
+## V1.5 – Stage 5 Homography Estimation
+
+V1.5 adds `ransacFitScoreKernel` as kernel 13. Each CUDA thread owns one
+four-correspondence hypothesis. The thread performs Hartley normalization for
+source B and destination A, builds the 9x9 normal matrix `A^T A`, runs the
+Jacobi rotation eigensolver, denormalizes the homography, checks its inverse,
+and evaluates symmetric transfer error over the training correspondences.
+
+The output for each hypothesis is the 3x3 matrix, inlier count, sum of squared
+symmetric errors, and a packed 32-bit inlier mask. Packing allows the CPU to
+reconstruct the winning inlier set without downloading a full byte-per-match
+array for every hypothesis.
+
+Host policy in `Stage5HomographyPolicy.cpp` preserves V0's stable ordering
+(ratio, distance, original index), `std::mt19937` seed, four unique sample
+indices, PROSAC-like pool growth, sample spatial-support tests in both images,
+best-model tie-break (larger inlier count, then lower squared error), adaptive
+iteration-limit formula, two refits, and mapping of inlier indices back to the
+input training-match list. Spatial hold-out splitting remains outside this
+function and must be performed before Stage 5, as it is in V0.
+
+For Basic CUDA, the current implementation schedules the configured maximum
+3000 hypotheses in one batch. CPU consumes results in original iteration order
+and stops model selection at the same adaptive limit as V0. Hypotheses beyond
+that limit have already been computed by the GPU and are ignored; this
+keeps the one-thread-per-hypothesis launch sufficiently wide for the T4, but
+means the host adaptive-stop decision does not yet save GPU scoring work.
+This is an explicit V1 limitation to measure before considering a streamed
+batch strategy as a later optimization.
+
+The final two inlier refits are CPU-side normalized DLT, following the agreed
+CPU/GPU split. This host implementation is unit-tested in a CPU-only target;
+it does not validate the CUDA `.cu` kernel. CUDA compilation and numerical
+comparison of the full RANSAC output against V0 still require execution on
+Google Colab Tesla T4.
