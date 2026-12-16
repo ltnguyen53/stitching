@@ -19,6 +19,9 @@ def main() -> int:
     assert "--reference-image left|right" in help_result.stdout
     assert "--working-dimension PX" in help_result.stdout
     assert "Homography-only" in help_result.stdout
+    assert "--version <0|1>" in help_result.stdout
+    assert "--cuda-smoke-test" in help_result.stdout
+    assert "Basic CUDA panorama pipeline" in help_result.stdout
     assert "--disable-exposure-compensation" in help_result.stdout
     assert "--disable-seam-finding" in help_result.stdout
     assert "--disable-multiband-blending" in help_result.stdout

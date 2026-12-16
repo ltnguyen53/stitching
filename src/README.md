@@ -1,8 +1,8 @@
-# Panorama Stitching — CPU Homography-only
+# Panorama Stitching — CPU V0 and Basic CUDA V1
 
 ## 1. Giới thiệu
 
-Đây là phiên bản CPU tuần tự của hệ thống ghép hai ảnh thành panorama bằng **một ma trận Homography toàn cục**. Source code, benchmark và bộ kiểm thử trong thư mục này chỉ mô tả và thực thi pipeline Homography-only.
+Project có hai backend chính thức: **V0 CPU Sequential** làm reference và **V1 Basic CUDA** chạy các phép tính chính của sáu stage panorama trên GPU. Cả hai sử dụng một ma trận Homography toàn cục (Homography-only). V0 được giữ làm baseline CPU; V1 dùng kernel CUDA cơ bản và hai CUDA streams độc lập cho nhánh ảnh A/B trước khi đồng bộ tại Matching.
 
 ## 2. Quy trình xử lý
 
@@ -24,10 +24,10 @@
 
 ## 3. Yêu cầu môi trường
 
-- CMake 3.16 trở lên.
-- Trình biên dịch hỗ trợ C++17.
-- Thư viện JPEG.
-- Python 3 (chỉ cần cho benchmark và các script dữ liệu).
+- CPU V0: CMake 3.16 trở lên, trình biên dịch C++17 và thư viện JPEG.
+- CUDA V1: CMake 3.18 trở lên, NVIDIA CUDA Toolkit/compiler (`nvcc`) và GPU NVIDIA.
+- Mục tiêu chạy đầu tiên: Google Colab NVIDIA T4 (`sm_75`).
+- Python 3 (benchmark và các script dữ liệu).
 - Các gói Python: `numpy`, `Pillow`, `pandas`, `matplotlib`.
 
 Cài các gói Python:
@@ -47,6 +47,24 @@ ctest --test-dir build --output-on-failure
 ```
 
 Executable được tạo tại `build/panorama_stitcher` trên Linux. Trên Windows, executable thường nằm trong `build/Release/panorama_stitcher.exe`.
+
+### Build CUDA V1 trên Google Colab T4
+
+Chọn `Runtime → Change runtime type → T4 GPU`, sau đó chạy:
+
+```bash
+bash scripts/build_cuda_colab.sh
+```
+
+Script build với `STITCH_ENABLE_CUDA=ON`, `CMAKE_CUDA_ARCHITECTURES=75`, chạy regression tests và thực hiện `--cuda-smoke-test`. Smoke test chỉ kiểm tra runtime/kernel cơ bản; nó không phải lệnh chạy panorama.
+
+Để chạy V1 với ảnh thật:
+
+```bash
+./build_cuda_t4/panorama_stitcher left.jpg right.jpg panorama_v1.jpg --version 1 --runs 5
+```
+
+CPU V0 vẫn chạy với `--version 0`. Nếu build CPU-only, `--version 1` sẽ báo `CUDA_BACKEND_STATUS: NOT_BUILT`.
 
 ## 5. Chạy ghép ảnh
 
@@ -110,10 +128,11 @@ python scripts/benchmark_dataset.py \
   --dataset /path/to/prepared_dataset \
   --executable /path/to/panorama_stitcher \
   --results-dir /path/to/results \
-  --runs 3
+  --version 0 --runs 5
 ```
 
-Benchmark mặc định chạy 4 cặp ảnh ở ba mức độ phân giải (12 trường hợp). Kết quả gồm panorama, log riêng cho từng trường hợp và `benchmark_summary.csv`. Mỗi lần chạy script sẽ tạo mới/ghi đè file `benchmark_summary.csv` trong `--results-dir`; dữ liệu đầu vào và source code không bị thay đổi.
+Benchmark mặc định chạy 4 cặp ảnh ở ba mức độ phân giải (12 trường hợp). Chọn backend bằng `--version 0` (CPU V0) hoặc `--version 1` (CUDA V1). Kết quả gồm panorama, log riêng cho từng trường hợp và `benchmark_summary.csv`. Mỗi lần chạy script sẽ tạo mới/ghi đè file `benchmark_summary.csv` trong `--results-dir`; dữ liệu đầu vào và source code không bị thay đổi.
+Để đo V1, build CUDA trên Colab T4 trước rồi đổi `--version 0` thành `--version 1`. Cùng một script và CSV schema được dùng cho hai backend; notebook lấy các cột macro-stage để vẽ biểu đồ và tính speedup. Không có command benchmark stage riêng.
 
 Có thể dùng một working dimension cố định cho tất cả mức phân giải:
 
@@ -122,7 +141,7 @@ python scripts/benchmark_dataset.py \
   --dataset /path/to/prepared_dataset \
   --executable /path/to/panorama_stitcher \
   --results-dir /path/to/results_fixed \
-  --runs 3 --scale-policy fixed --fixed-working-dimension 1920
+  --runs 5 --scale-policy fixed --fixed-working-dimension 1920
 ```
 
 ## 8. Tuning working dimension
@@ -166,17 +185,35 @@ python scripts/validate_synthetic_homography.py \
 - `tests/`: regression tests C++ và Python.
 - `REFERENCES.md`: tài liệu tham khảo cho các thuật toán được sử dụng.
 
-## 11. Phạm vi phiên bản
+## 11. CUDA V1 Basic CUDA — Google Colab NVIDIA T4
 
-Source này là phiên bản CPU tuần tự Homography-only. Không có backend CUDA trong project này. Mọi thông tin về quy trình, tham số và benchmark trong tài liệu được mô tả theo đúng source code đi kèm.
+`STITCH_ENABLE_CUDA=OFF` là mặc định để CPU V0 luôn build được mà không cần CUDA Toolkit. Khi bật CUDA, source build thêm `stitch_cuda_common` và tích hợp backend V1 vào cùng executable. T4 dùng compute capability 7.5, nên script Colab build với `CMAKE_CUDA_ARCHITECTURES=75`.
 
+### Kiến trúc streams
 
-## Ablation controls for V0 report
+- Stream A: upload ảnh A, resampling, preprocessing, multi-scale Harris/NMS và descriptor.
+- Stream B: thực hiện các thao tác tương tự độc lập cho ảnh B.
+- Hai stream được đồng bộ trước Matching. Matching, Homography và Warp/Blend chạy trong stream điều phối vì cần dữ liệu từ cả hai ảnh.
 
-The official V0 run enables exposure compensation, dynamic-programming seam finding, and multi-band blending by default. The following optional command-line flags disable one stage at a time for output-image comparison only:
+Các staging buffer quan trọng dùng page-locked host memory; tài nguyên cho hai nhánh được cấp phát trước khi enqueue kernel để tránh cấp phát đồng bộ xen giữa các nhánh.
 
-- `--disable-exposure-compensation`
-- `--disable-seam-finding` (uses a row-wise midpoint overwrite seam)
-- `--disable-multiband-blending` (uses direct feather blending around the selected seam)
+### Phạm vi xử lý
 
-Do not use ablation runs as the official V0 timing baseline. The regular benchmark script invokes the executable without these flags, so all three stages remain enabled.
+Các phép tính chính trên GPU gồm resize, grayscale/Gaussian, gradient/Harris response/NMS, orientation/descriptor/RootSIFT, pairwise L2/top-2/ratio/mutual matching, normalized DLT/RANSAC hypothesis scoring, inverse warp, exposure sampling/application, DP seam, multi-band pyramid/blending và crop. Một số bước điều phối nhỏ vẫn ở host: candidate quota/ordering, spatial validation split, seeded RANSAC sample scheduling và best-model control, median selection của exposure, canvas geometry và Quality Gate. Các bước này không thay thế phép tính ảnh chính của từng stage.
+
+### Chạy runtime diagnostic và V1 panorama
+
+```bash
+./build_cuda_t4/panorama_stitcher --cuda-smoke-test
+./build_cuda_t4/panorama_stitcher left.jpg right.jpg panorama_v1.jpg --version 1 --runs 5
+```
+
+`--cuda-smoke-test` chỉ là phép thử runtime. `--version 1` là pipeline panorama đầy đủ, cần hai ảnh đầu vào.
+
+### Đo thời gian
+
+V1 xuất macro-stage timing, end-to-end, thời gian upload ảnh đầu vào, download panorama cuối và tổng device stage-span được đo. Các bản sao metadata trung gian được tính trong stage chứa chúng; do đó hai trường H2D/D2H trên chỉ là thời gian transfer ảnh đầu vào và panorama đầu ra, không phải tổng mọi transfer nội bộ. Stage timings A/B được đo theo critical-path span của nhánh chậm hơn; tổng device stage-span không phải tổng thời gian kernel busy của GPU. Notebook có thể dùng cùng `scripts/benchmark_dataset.py` với `--version 0` và `--version 1` để tạo bảng so sánh.
+
+### Trạng thái xác minh
+
+CPU V0 đã build và 11/11 regression tests PASS trong môi trường phát triển. CUDA V1 source đã được viết và tích hợp vào CMake/CLI, nhưng chưa thể xác minh compile hoặc runtime tại môi trường này vì không có `nvcc` và GPU. Cần chạy script trên Colab T4 trước khi coi V1 là đã được kiểm chứng; không sử dụng số timing CUDA chưa đo thực tế trong báo cáo.

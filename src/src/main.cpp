@@ -1,7 +1,16 @@
-// CLI for the sequential CPU Homography-only panorama pipeline.
+// Panorama stitching CLI: sequential CPU V0 and Basic CUDA V1.
 #include "stitch/config.hpp"
 #include "stitch/image_io.hpp"
 #include "stitch/pipeline.hpp"
+
+#ifndef STITCH_HAS_CUDA
+#define STITCH_HAS_CUDA 0
+#endif
+
+#if STITCH_HAS_CUDA
+#include "stitch_cuda/cuda_backend.hpp"
+#include "stitch_cuda/cuda_pipeline.hpp"
+#endif
 
 #include <algorithm>
 #include <cstdlib>
@@ -25,20 +34,27 @@ struct ProgramOptions {
     int validation_offset = 0;
     std::string reference_image = "left";
     bool strict_quality = false;
+    bool cuda_smoke_test = false;
     stitch::RenderOptions render_options;
 };
 
 void printUsage(const char* program_name) {
-    std::cout << "USAGE:\n  " << program_name
-              << " <left_image_path.jpg> <right_image_path.jpg> <panorama_path.jpg> --version 0"
-              << " [--runs N] [--working-dimension PX] [--validation-offset N]"
-              << " [--reference-image left|right] [--strict-quality]\n"
-              << " [--disable-exposure-compensation] [--disable-seam-finding]"
-              << " [--disable-multiband-blending]\n\n"
-              << "Sequential CPU Homography-only implementation using one global projective transform.\n"
-              << "Pipeline: resize -> preprocess -> Harris features -> 128D RootSIFT descriptors -> "
-              << "matching -> spatial validation split -> Homography RANSAC/validation -> "
-              << "projective warp -> exposure compensation -> seam finding -> multi-band blending -> crop.\n";
+    std::cout
+        << "USAGE:\n  " << program_name
+        << " <left_image_path.jpg> <right_image_path.jpg> <panorama_path.jpg> --version <0|1>"
+        << " [--runs N] [--working-dimension PX] [--validation-offset N]"
+        << " [--reference-image left|right] [--strict-quality]\n"
+        << " [--disable-exposure-compensation] [--disable-seam-finding]"
+        << " [--disable-multiband-blending]\n\n"
+        << "CUDA runtime diagnostic (not a project version):\n  " << program_name
+        << " --cuda-smoke-test\n\n"
+        << "Version 0: sequential CPU Homography-only reference pipeline.\n"
+        << "Version 1: Basic CUDA panorama pipeline; independent A/B feature branches use separate streams,"
+           " then join before matching.\n"
+        << "CUDA V1 uses straightforward kernels and keeps image-processing stages on the GPU.\n"
+        << "Pipeline: resampling -> preprocessing -> Harris detection -> 128D RootSIFT -> matching -> "
+        << "spatial validation split -> Homography RANSAC/hold-out validation -> inverse warp -> "
+        << "exposure compensation -> DP seam -> multi-band blending -> crop -> quality evaluation.\n";
 }
 
 std::string getArgumentValue(int& index, int argc, char** argv, const std::string& option_name) {
@@ -52,9 +68,16 @@ ProgramOptions parseArguments(int argc, char** argv) {
         printUsage(argv[0]);
         std::exit(0);
     }
+    if (argc == 2 && std::string(argv[1]) == "--cuda-smoke-test") {
+        ProgramOptions options;
+        options.cuda_smoke_test = true;
+        return options;
+    }
     if (argc < 5) {
         printUsage(argv[0]);
-        throw std::runtime_error("Provide the LEFT image path, RIGHT image path, panorama output path, and --version 0.");
+        throw std::runtime_error(
+            "Provide two input images, an output image, and --version 0 or --version 1. "
+            "Use --cuda-smoke-test for a standalone runtime diagnostic.");
     }
 
     ProgramOptions options;
@@ -69,12 +92,9 @@ ProgramOptions parseArguments(int argc, char** argv) {
         else if (option == "--validation-offset") options.validation_offset = std::stoi(getArgumentValue(i, argc, argv, option));
         else if (option == "--reference-image") options.reference_image = getArgumentValue(i, argc, argv, option);
         else if (option == "--strict-quality") options.strict_quality = true;
-        else if (option == "--disable-exposure-compensation")
-            options.render_options.exposure_compensation = false;
-        else if (option == "--disable-seam-finding")
-            options.render_options.dynamic_seam_finding = false;
-        else if (option == "--disable-multiband-blending")
-            options.render_options.multi_band_blending = false;
+        else if (option == "--disable-exposure-compensation") options.render_options.exposure_compensation = false;
+        else if (option == "--disable-seam-finding") options.render_options.dynamic_seam_finding = false;
+        else if (option == "--disable-multiband-blending") options.render_options.multi_band_blending = false;
         else if (option == "--help") {
             printUsage(argv[0]);
             std::exit(0);
@@ -83,8 +103,13 @@ ProgramOptions parseArguments(int argc, char** argv) {
         }
     }
 
-    if (options.version != 0)
-        throw std::runtime_error("Only the compatibility selector --version 0 is supported.");
+    if (options.version != 0 && options.version != 1)
+        throw std::runtime_error("--version currently accepts 0 (CPU) or 1 (Basic CUDA).");
+#if !STITCH_HAS_CUDA
+    if (options.version == 1)
+        throw std::runtime_error(
+            "CUDA_BACKEND_STATUS: NOT_BUILT. Reconfigure with -DSTITCH_ENABLE_CUDA=ON on a CUDA toolkit runtime.");
+#endif
     if (options.runs < 1) throw std::runtime_error("--runs must be at least 1.");
     if (options.working_dimension < 256 || options.working_dimension > 8192)
         throw std::runtime_error("--working-dimension must be in the range [256, 8192].");
@@ -120,13 +145,62 @@ const char* qualityStatusLabel(const std::string& status) {
 int main(int argc, char** argv) {
     try {
         const ProgramOptions options = parseArguments(argc, argv);
+
+        if (options.cuda_smoke_test) {
+#if STITCH_HAS_CUDA
+            const stitch::cuda_backend::SmokeTestResult smoke = stitch::cuda_backend::runSmokeTest();
+            const auto& device = smoke.device;
+            const double memory_mib = static_cast<double>(device.total_global_memory_bytes) / (1024.0 * 1024.0);
+            std::cout << std::fixed << std::setprecision(3)
+                      << "PROGRAM: CUDA runtime diagnostic\n"
+                      << "CUDA_BACKEND_STATUS: " << (smoke.passed ? "PASS" : "FAIL") << '\n'
+                      << "CUDA_DEVICE_INDEX: " << device.device_index << '\n'
+                      << "CUDA_DEVICE_NAME: " << device.name << '\n'
+                      << "CUDA_COMPUTE_CAPABILITY: " << device.compute_major << '.' << device.compute_minor << '\n'
+                      << "CUDA_GLOBAL_MEMORY_MIB: " << memory_mib << '\n'
+                      << "CUDA_MULTIPROCESSORS: " << device.multiprocessor_count << '\n'
+                      << "CUDA_WARP_SIZE: " << device.warp_size << '\n'
+                      << "CUDA_MAX_THREADS_PER_BLOCK: " << device.max_threads_per_block << '\n'
+                      << "CUDA_DRIVER_VERSION: " << device.driver_version << '\n'
+                      << "CUDA_RUNTIME_VERSION: " << device.runtime_version << '\n'
+                      << "CUDA_SMOKE_ELEMENTS_CHECKED: " << smoke.elements_checked << '\n'
+                      << "CUDA_SMOKE_OUTPUT_SUM: " << smoke.output_sum << '\n'
+                      << "CUDA_SMOKE_KERNEL_TIME_MS: " << smoke.kernel_time_ms << '\n'
+                      << "CUDA_SMOKE_MESSAGE: " << smoke.message << '\n';
+            return smoke.passed ? 0 : 1;
+#else
+            std::cerr << "CUDA_BACKEND_STATUS: NOT_BUILT\n"
+                      << "Build with -DSTITCH_ENABLE_CUDA=ON in a CUDA toolkit environment.\n";
+            return 2;
+#endif
+        }
+
         const stitch::Image left = stitch::loadJpeg(options.left_image_path);
         const stitch::Image right = stitch::loadJpeg(options.right_image_path);
         const bool use_left_as_reference = options.reference_image == "left";
         const stitch::Image& image_a = use_left_as_reference ? left : right;
         const stitch::Image& image_b = use_left_as_reference ? right : left;
 
-        std::cout << "PROGRAM: Panorama stitching - sequential CPU Homography-only\n"
+#if STITCH_HAS_CUDA
+        stitch::cuda_backend::DeviceInfo cuda_device;
+        if (options.version == 1) cuda_device = stitch::cuda_backend::queryActiveDevice();
+#endif
+
+        const auto run_pipeline = [&](const stitch::Image& a, const stitch::Image& b) {
+            if (options.version == 0)
+                return stitch::runPipeline(a, b, options.working_dimension,
+                                           options.validation_offset, options.render_options);
+#if STITCH_HAS_CUDA
+            return stitch::cuda_backend::runPipelineCuda(a, b, options.working_dimension,
+                                                          options.validation_offset, options.render_options);
+#else
+            throw std::runtime_error("CUDA V1 is not available in this CPU-only build.");
+#endif
+        };
+
+        std::cout << "PROGRAM: Panorama stitching - "
+                  << (options.version == 0 ? "sequential CPU Homography-only" : "Basic CUDA V1") << '\n'
+                  << "VERSION: " << options.version << '\n'
                   << "TRANSFORM_MODEL: GLOBAL_HOMOGRAPHY\n"
                   << "INPUT_LEFT_SIZE: " << left.width << " x " << left.height << " px\n"
                   << "INPUT_RIGHT_SIZE: " << right.width << " x " << right.height << " px\n"
@@ -137,12 +211,20 @@ int main(int argc, char** argv) {
                   << "RUNS: " << options.runs << '\n'
                   << "EXPOSURE_COMPENSATION: " << (options.render_options.exposure_compensation ? "ENABLED" : "DISABLED") << '\n'
                   << "DYNAMIC_PROGRAMMING_SEAM: " << (options.render_options.dynamic_seam_finding ? "ENABLED" : "DISABLED") << '\n'
-                  << "MULTIBAND_BLENDING: " << (options.render_options.multi_band_blending ? "ENABLED" : "DISABLED") << '\n'
-                  << "PIPELINE_DESCRIPTION: " << stitch::pipelineDescription() << '\n';
+                  << "MULTIBAND_BLENDING: " << (options.render_options.multi_band_blending ? "ENABLED" : "DISABLED") << '\n';
+#if STITCH_HAS_CUDA
+        if (options.version == 1) {
+            std::cout << "CUDA_DEVICE_NAME: " << cuda_device.name << '\n'
+                      << "CUDA_COMPUTE_CAPABILITY: " << cuda_device.compute_major << '.' << cuda_device.compute_minor << '\n'
+                      << "CUDA_RUNTIME_VERSION: " << cuda_device.runtime_version << '\n'
+                      << "CUDA_STREAM_TOPOLOGY: TWO_INDEPENDENT_IMAGE_STREAMS_JOIN_BEFORE_MATCHING\n";
+        }
+#endif
+        if (options.version == 0)
+            std::cout << "PIPELINE_DESCRIPTION: " << stitch::pipelineDescription() << '\n';
 
-        const stitch::PipelineResult warmup = stitch::runPipeline(
-            image_a, image_b, options.working_dimension, options.validation_offset,
-            options.render_options);
+        // One untimed warm-up, as required by the course benchmark protocol.
+        stitch::PipelineResult warmup = run_pipeline(image_a, image_b);
         if (!warmup.success) {
             std::cout << "EXECUTION_STATUS: FAIL\nQUALITY_STATUS: FAIL\n"
                       << "QUALITY_FAILURE: " << warmup.failure_reason << '\n';
@@ -152,18 +234,16 @@ int main(int argc, char** argv) {
         std::vector<double> resample_times, preprocess_times, detection_times, description_times;
         std::vector<double> matching_times, split_times, homography_times, warp_blend_times;
         std::vector<double> quality_times, other_times, total_times;
+        std::vector<double> h2d_times, d2h_times, kernel_times;
         for (auto* samples : {&resample_times, &preprocess_times, &detection_times,
                               &description_times, &matching_times, &split_times,
                               &homography_times, &warp_blend_times, &quality_times,
-                              &other_times, &total_times}) {
+                              &other_times, &total_times, &h2d_times, &d2h_times, &kernel_times})
             samples->reserve(static_cast<std::size_t>(options.runs));
-        }
 
         stitch::PipelineResult final_result;
         for (int run_index = 0; run_index < options.runs; ++run_index) {
-            final_result = stitch::runPipeline(
-                image_a, image_b, options.working_dimension, options.validation_offset,
-            options.render_options);
+            final_result = run_pipeline(image_a, image_b);
             if (!final_result.success) throw std::runtime_error(final_result.failure_reason);
             resample_times.push_back(final_result.times.resample_ms);
             preprocess_times.push_back(final_result.times.preprocess_ms);
@@ -176,9 +256,11 @@ int main(int argc, char** argv) {
             quality_times.push_back(final_result.times.quality_ms);
             other_times.push_back(final_result.times.other_ms);
             total_times.push_back(final_result.times.total_ms);
+            h2d_times.push_back(final_result.times.input_images_h2d_ms);
+            d2h_times.push_back(final_result.times.final_panorama_d2h_ms);
+            kernel_times.push_back(final_result.times.cuda_stage_device_span_sum_ms);
             std::cout << "RUN: " << (run_index + 1) << '/' << options.runs << " - "
-                      << std::fixed << std::setprecision(2)
-                      << final_result.times.total_ms << " ms\n";
+                      << std::fixed << std::setprecision(2) << final_result.times.total_ms << " ms\n";
         }
 
         stitch::saveJpeg(final_result.panorama, options.panorama_path, 95);
@@ -188,8 +270,7 @@ int main(int argc, char** argv) {
                   << "PANORAMA_PATH: " << options.panorama_path << '\n'
                   << "PANORAMA_OUTPUT_WIDTH_PX: " << final_result.panorama.width << '\n'
                   << "PANORAMA_OUTPUT_HEIGHT_PX: " << final_result.panorama.height << '\n'
-                  << "PANORAMA_OUTPUT_CANVAS_SIZE: " << final_result.panorama.width << " x "
-                  << final_result.panorama.height << " px\n"
+                  << "PANORAMA_OUTPUT_CANVAS_SIZE: " << final_result.panorama.width << " x " << final_result.panorama.height << " px\n"
                   << "VALID_PIXEL_RETENTION_RATIO: " << final_result.stats.crop.valid_pixel_retention_ratio << '\n'
                   << "VALID_PIXELS_BEFORE_CROP: " << final_result.stats.crop.valid_pixels_before_crop << '\n'
                   << "VALID_PIXELS_RETAINED: " << final_result.stats.crop.valid_pixels_retained << '\n'
@@ -235,7 +316,6 @@ int main(int argc, char** argv) {
             std::cout << "KEYPOINTS_IMAGE_B_SCALE_" << (level + 1) << ": "
                       << final_result.stats.keypoints_by_octave_b[level] << '\n';
         }
-
         if (final_result.has_estimated_homography) {
             const char* direction = use_left_as_reference ? "RIGHT_TO_LEFT" : "LEFT_TO_RIGHT";
             std::cout << "ESTIMATED_HOMOGRAPHY_" << direction << ": ";
@@ -261,6 +341,11 @@ int main(int argc, char** argv) {
         printTiming("WARP_AND_BLEND_TIME_MS", warp_blend_times);
         printTiming("QUALITY_EVALUATION_TIME_MS", quality_times);
         printTiming("UNACCOUNTED_TIME_MS", other_times);
+        if (options.version == 1) {
+            printTiming("INPUT_IMAGES_H2D_TIME_MS", h2d_times);
+            printTiming("FINAL_PANORAMA_D2H_TIME_MS", d2h_times);
+            printTiming("CUDA_MEASURED_STAGE_SPAN_SUM_MS", kernel_times);
+        }
         std::cout << "END_TO_END_AVERAGE_MS: " << calculateMean(total_times)
                   << "\nEND_TO_END_MINIMUM_MS: " << calculateMinimum(total_times) << '\n';
 

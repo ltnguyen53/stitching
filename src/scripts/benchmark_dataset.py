@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Benchmark the sequential CPU Homography-only panorama pipeline."""
+"""Benchmark CPU V0 or Basic CUDA V1 on the same prepared panorama dataset."""
 
 from __future__ import annotations
 
@@ -70,7 +70,11 @@ CSV_HEADERS = {
     "quality_evaluation_ms": "Quality evaluation time (ms)",
     "unaccounted_ms": "Time outside individual stage timers (ms)",
     "end_to_end_ms": "End-to-end average time (ms)",
-    "end_to_end_min_ms": "End-to-end minimum time (ms)", "error": "Execution error",
+    "end_to_end_min_ms": "End-to-end minimum time (ms)",
+    "input_images_h2d_ms": "Input images H2D time (ms)",
+    "final_panorama_d2h_ms": "Final panorama D2H time (ms)",
+    "cuda_measured_stage_span_sum_ms": "Measured CUDA stage-span sum (ms)",
+    "error": "Execution error",
 }
 for scale_level in range(1, 6):
     CSV_HEADERS[f"keypoints_a_scale_{scale_level}"] = f"Keypoints in image A at scale level {scale_level}"
@@ -83,19 +87,20 @@ def extract_value(pattern: str, text: str, default: str = "") -> str:
 
 
 def run_case(executable: Path, pair_dir: Path, level: str,
-             results_dir: Path, runs: int, working_dimension: int) -> dict[str, str]:
+             results_dir: Path, runs: int, working_dimension: int,
+             version: int) -> dict[str, str]:
     left_path = pair_dir / level / "left.jpg"
     right_path = pair_dir / level / "right.jpg"
     if not left_path.is_file() or not right_path.is_file():
         raise FileNotFoundError(f"Missing input image: {left_path} or {right_path}")
 
-    case_dir = results_dir / pair_dir.name / level
+    case_dir = results_dir / f"V{version}" / pair_dir.name / level
     case_dir.mkdir(parents=True, exist_ok=True)
     panorama_path = case_dir / "panorama.jpg"
     log_path = case_dir / "run.log"
     command = [
         str(executable), str(left_path), str(right_path), str(panorama_path),
-        "--version", "0", "--runs", str(runs),
+        "--version", str(version), "--runs", str(runs),
         "--working-dimension", str(working_dimension), "--validation-offset", "0",
         "--reference-image", "left",
     ]
@@ -107,6 +112,7 @@ def run_case(executable: Path, pair_dir: Path, level: str,
     quality_status = extract_value(r"^QUALITY_STATUS:\s*(PASS|WARNING|FAIL)\s*$", process.stdout, "NOT_REPORTED")
     input_width, input_height = INPUT_SIZES[level]
     row = {
+        "version": f"V{version}",
         "pair": pair_dir.name,
         "pair_type": "challenging" if pair_dir.name == "challenging_pair" else "standard",
         "resolution": level, "input_width": str(input_width), "input_height": str(input_height),
@@ -114,6 +120,10 @@ def run_case(executable: Path, pair_dir: Path, level: str,
         "execution_status": execution_status, "quality_status": quality_status,
         "input_left_size": extract_value(r"^INPUT_LEFT_SIZE:\s*(.+)$", process.stdout),
         "input_right_size": extract_value(r"^INPUT_RIGHT_SIZE:\s*(.+)$", process.stdout),
+        "cuda_device_name": extract_value(r"^CUDA_DEVICE_NAME:\s*(.+)$", process.stdout),
+        "cuda_compute_capability": extract_value(r"^CUDA_COMPUTE_CAPABILITY:\s*(.+)$", process.stdout),
+        "cuda_runtime_version": extract_value(r"^CUDA_RUNTIME_VERSION:\s*(.+)$", process.stdout),
+        "cuda_stream_topology": extract_value(r"^CUDA_STREAM_TOPOLOGY:\s*(.+)$", process.stdout),
         "working_width_a": extract_value(r"^WORKING_WIDTH_A:\s*(\d+)$", process.stdout),
         "working_height_a": extract_value(r"^WORKING_HEIGHT_A:\s*(\d+)$", process.stdout),
         "working_width_b": extract_value(r"^WORKING_WIDTH_B:\s*(\d+)$", process.stdout),
@@ -177,6 +187,9 @@ def run_case(executable: Path, pair_dir: Path, level: str,
         "homography_ransac_ms": "HOMOGRAPHY_ESTIMATION_TIME_MS", "warp_blend_ms": "WARP_AND_BLEND_TIME_MS",
         "quality_evaluation_ms": "QUALITY_EVALUATION_TIME_MS", "unaccounted_ms": "UNACCOUNTED_TIME_MS",
         "end_to_end_ms": "END_TO_END_AVERAGE_MS", "end_to_end_min_ms": "END_TO_END_MINIMUM_MS",
+        "input_images_h2d_ms": "INPUT_IMAGES_H2D_TIME_MS",
+        "final_panorama_d2h_ms": "FINAL_PANORAMA_D2H_TIME_MS",
+        "cuda_measured_stage_span_sum_ms": "CUDA_MEASURED_STAGE_SPAN_SUM_MS",
     }
     for column, key in timing_fields.items():
         row[column] = extract_value(rf"^{key}:\s*([0-9.eE+-]+)\s*$", process.stdout)
@@ -197,6 +210,8 @@ def main() -> int:
     parser.add_argument("--executable", type=Path, required=True, help="Path to the compiled panorama executable.")
     parser.add_argument("--results-dir", type=Path, required=True,
                         help="Directory for panoramas, run logs, and the summary CSV.")
+    parser.add_argument("--version", type=int, choices=(0, 1), default=0,
+                        help="Pipeline version: 0=CPU Sequential, 1=Basic CUDA.")
     parser.add_argument("--runs", type=int, default=5, help="Timed repetitions after one untimed warm-up run.")
     parser.add_argument("--scale-policy", choices=("resolution-aware", "fixed"), default="resolution-aware",
                         help="Use 1280/1920/3840 for Small/Medium/Large, or one fixed dimension.")
@@ -231,7 +246,7 @@ def main() -> int:
             working_dimension = (WORKING_DIMENSION_BY_LEVEL[level] if args.scale_policy == "resolution-aware"
                                  else args.fixed_working_dimension)
             rows.append(run_case(executable, pair_dir, level, args.results_dir,
-                                 args.runs, int(working_dimension)))
+                                 args.runs, int(working_dimension), args.version))
 
     args.results_dir.mkdir(parents=True, exist_ok=True)
     summary_csv = args.results_dir / "benchmark_summary.csv"

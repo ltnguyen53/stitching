@@ -93,6 +93,14 @@ struct StageTimes {
     double warp_blend_ms = 0.0;
     double quality_ms = 0.0;
     double other_ms = 0.0;
+    // CUDA timing fields. For V0 these remain zero. Transfer fields cover the
+    // initial input upload and final panorama download; intermediate device
+    // bookkeeping copies are included in their containing stage latency.
+    double input_images_h2d_ms = 0.0;
+    double final_panorama_d2h_ms = 0.0;
+    // Sum of measured CUDA stage event spans. This includes device-side copies
+    // inside those stages; it is not a pure sum of kernel-only durations.
+    double cuda_stage_device_span_sum_ms = 0.0;
     double total_ms = 0.0;
 };
 
