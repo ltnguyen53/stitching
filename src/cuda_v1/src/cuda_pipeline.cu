@@ -1,9 +1,9 @@
 // CUDA V1 initialization entry point.
-// Stage-level kernel implementations are now present for Preprocessing,
-// Multi-scale Harris Detection, Description, Descriptor Matching, and Homography.
-// The complete
-// six-stage panorama pipeline is still incomplete, so the CLI must not claim a
-// successful V1 panorama run until all remaining stages are integrated.
+// Stage-level kernel implementations are present for all six stages:
+// Preprocessing, Harris, Description, Matching, Homography, and Warp/Blend.
+// The stage APIs are not yet composed into one end-to-end V1 pipeline, so the
+// CLI must not claim a successful CUDA panorama run until that integration and
+// its Colab Tesla T4 verification are complete.
 #include "stitch/cuda_backend.hpp"
 
 namespace stitch {
@@ -20,10 +20,11 @@ CudaFoundationStatus initializeCudaV1Foundation() {
         status.message = status.runtime.error_message;
     } else {
         status.message =
-            "CUDA runtime and device initialized. Stage 1 preprocessing, Stage 2 "
-            "multi-scale Harris detection, Stage 3 descriptor, Stage 4 matching, "
-            "and Stage 5 Homography kernels are implemented; Stage 6 and full-pipeline "
-            "integration are not complete yet.";
+            "CUDA runtime and device initialized. Stage-level CUDA APIs and kernels "
+            "for all six stages are implemented, including Stage 6 warp, exposure, "
+            "seam finding and seam-local multi-band blending. The end-to-end V1 "
+            "orchestration across Stages 1-6 and its CUDA runtime verification are "
+            "still pending; no CUDA panorama is claimed by this status check.";
     }
     return status;
 }

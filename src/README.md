@@ -66,7 +66,7 @@ ctest --test-dir build-cuda --output-on-failure
 
 Có thể dùng script `scripts/build_cuda_colab.sh` trên Google Colab T4 để thực hiện các bước trên.
 
-**Lưu ý trạng thái:** CUDA V1 hiện có CUDA Foundation và các API/kernel stage-level cho Stage 1 Preprocessing, Stage 2 Harris, Stage 3 Description, Stage 4 Matching và Stage 5 Homography. Stage 6 Warp/Blend và tích hợp full pipeline chưa hoàn thành. Lựa chọn V1 không fallback sang CPU V0.
+**Lưu ý trạng thái:** CUDA V1 hiện có API/kernel stage-level cho cả sáu stage, bao gồm Stage 6 Warp/Exposure/Seam/Multi-band Blend. Tuy nhiên, các API từng stage vẫn chưa được nối thành một luồng end-to-end từ ảnh đầu vào đến panorama; lựa chọn `--version 1` chưa tuyên bố tạo panorama GPU và không fallback sang CPU V0.
 
 Executable được tạo tại `build/panorama_stitcher` hoặc `build-cuda/panorama_stitcher` trên Linux. Trên Windows, executable thường nằm trong thư mục cấu hình tương ứng.
 
@@ -82,7 +82,7 @@ Trong giai đoạn V1 chưa đủ sáu stage, có thể kiểm tra dispatcher v�
 ./build-cuda/panorama_stitcher left.jpg right.jpg panorama.jpg --version 1
 ```
 
-Lệnh kiểm tra này cố ý trả mã thoát `2` vì V1 chưa có full pipeline panorama. Sau V1.5, source đã có 13/24 kernel thuộc năm stage đầu; lệnh vẫn chỉ báo trạng thái backend/runtime/device và không tuyên bố đã tạo panorama GPU.
+Lệnh kiểm tra này cố ý trả mã thoát `2` vì các API stage-level chưa được tích hợp thành full panorama pipeline. Sau V1.6, source có đủ 24/24 kernel thuộc sáu stage; lệnh vẫn chỉ báo trạng thái backend/runtime/device và không tuyên bố đã tạo panorama GPU.
 
 Một số tùy chọn:
 
@@ -193,7 +193,7 @@ python scripts/validate_synthetic_homography.py \
 - `include/stitch/`: kiểu dữ liệu, cấu hình và API công khai; `cuda_backend.hpp` là giao diện dispatcher không phụ thuộc CUDA header.
 - `src/`: implementation C++ của pipeline CPU V0.
 - `cuda_common/`: CUDA error handling, memory/image wrappers, stream/event, timing và runtime query dùng chung.
-- `cuda_v1/`: CUDA V1 types, điểm khởi tạo backend và các stage kernels. `Stage1V1.cu` đến `Stage5V1.cu` triển khai Preprocessing, Harris Detection, Description, Matching và Homography; `Stage5HomographyPolicy.cpp` giữ sample scheduling và refit policy CPU có thể kiểm thử độc lập.
+- `cuda_v1/`: CUDA V1 types, điểm khởi tạo backend và các stage kernels. `Stage1V1.cu` đến `Stage6V1.cu` triển khai sáu stage; các file `*Policy.cpp` giữ những quyết định host-side có thể kiểm thử độc lập.
 - `scripts/`: chuẩn bị dataset, benchmark, tuning, kiểm tra dữ liệu và build CUDA Colab.
 - `tests/`: regression tests C++ và Python.
 - `REFERENCES.md`: tài liệu tham khảo cho các thuật toán được sử dụng.
@@ -207,7 +207,8 @@ python scripts/validate_synthetic_homography.py \
 - **V1.3 – Description:** đã implement `describeKeypointsKernel` và `gatherValidKernel` trong `cuda_v1/src/Stage3V1.cu`. Descriptor 128D tiếp tục nằm trên GPU; CPU chỉ nhận validity flags và keypoint metadata nhỏ.
 - **V1.4 – Matching:** đã implement `pairwiseDistanceKernel` và `nearestTwoKernel` trong `cuda_v1/src/Stage4V1.cu`; CPU giữ ratio, mutual, stable ordering và physical-keypoint duplicate policy.
 - **V1.5 – Homography:** đã implement `ransacFitScoreKernel` trong `cuda_v1/src/Stage5V1.cu`. Một thread xử lý một hypothesis gồm normalized DLT, Jacobi 9×9, inverse và symmetric transfer error. CPU giữ deterministic sample generation, spatial support, best-model selection, adaptive stopping và hai lần refit. Input phải là training matches, không có hold-out matches.
-- **V1 tổng thể:** chưa hoàn thành; chưa có full CUDA panorama cho đến khi Stage 6 được triển khai và sáu stage được tích hợp. Không được dùng timing stage-level làm full-pipeline benchmark.
+- **V1.6 – Warp and Blending:** đã triển khai 11 kernel trong `cuda_v1/src/Stage6V1.cu`, cùng API `runStage6WarpBlendV1()`. CPU giữ canvas geometry, exposure median, DP backtracking/median smoothing và crop. Các phép tính pixel chính gồm inverse warp, exposure sampling/gain, seam energy/DP, ownership composite, patch preparation và Gaussian/Laplacian multi-band reconstruction chạy trên GPU.
+- **V1 tổng thể:** đủ 24/24 kernel và 6/6 stage có API stage-level. End-to-end orchestration nối Stage 1 đến Stage 6, CUDA build/runtime trên Tesla T4 và numerical parity với V0 vẫn cần hoàn tất/xác minh. Không được dùng timing stage-level làm full-pipeline benchmark.
 
 Mọi benchmark V0 phải build với `STITCH_ENABLE_CUDA=OFF` hoặc dùng executable CPU-only để giữ baseline độc lập.
 
@@ -319,7 +320,7 @@ Trên Colab Tesla T4 cần đối chiếu: số descriptor hợp lệ, keypoint 
 
 ## CUDA V1 progress
 
-The current source contains 13 of the planned 24 Basic CUDA kernels across Stages 1–5. Stage 6 (Warping and Blending) and full-pipeline integration remain incomplete. Stage 4 ratio/mutual policy and Stage 5 RANSAC sampling, best-model control, adaptive stopping and final refits remain CPU-side by design.
+The current source contains all 24 planned Basic CUDA kernels across six stage-level APIs. Stage 6 is implemented in `Stage6V1.cu`; end-to-end orchestration across Stages 1–6 remains incomplete. Stage 4 ratio/mutual policy, Stage 5 RANSAC sampling/best-model control/adaptive stopping/refits, and Stage 6 geometry/exposure median/backtracking/smoothing/crop remain CPU-side by design.
 
 ### V1.4 Matching details
 
@@ -346,3 +347,48 @@ iteration order, but GPU calculations beyond that selected prefix may already
 have run. This limitation is explicit and should be profiled before designing
 a later streamed/batched optimization. CUDA execution and numerical parity
 remain unverified until a Colab Tesla T4 run.
+
+
+## V1.6 – Stage 6 Warp and Blending
+
+Stage 6 adds all eleven planned CUDA kernels in `cuda_v1/src/Stage6V1.cu` and the stage entry point `runStage6WarpBlendV1()` declared in `cuda_v1/include/stitch_cuda/v1/stage6_warp_blend.cuh`. The function accepts the original/native-resolution RGB images and a validated homography `H(B->A)`; it returns the cropped panorama and stage timing/diagnostics. It is a stage-level API and is not yet called by the command-line end-to-end CUDA pipeline.
+
+| Kernel | CUDA work | Mapping |
+|---|---|---|
+| `inverseWarpKernel` (14) | Inverse projective sampling of A/B, bilinear RGB and validity masks | One thread/canvas pixel |
+| `collectExposureRatiosKernel` (15) | Deterministic sparse overlap ratio samples and filtering flags | One thread/sample |
+| `applyExposureGainKernel` (16) | Bounded gain application to valid B pixels | One thread/pixel |
+| `rowBoundsKernel` (17) | Inclusive overlap min/max x for each row | One thread/row |
+| `seamEnergyKernel` (18) | Color, central-difference gradient, edge and boundary energy | One thread/pixel |
+| `seamDpRowKernel` (19) | Row-dependent min-cost recurrence and int8 backpointers | One CTA advances rows; threads cover ROI columns |
+| `compositeKernel` (20) | Hard ownership composite and blended-patch insertion | One thread/canvas pixel |
+| `blendPrepareKernel` (21) | Two float patch layers and cubic smoothstep mask | One thread/patch pixel |
+| `pyrDownKernel` (22) | Separable 5-tap Gaussian filtering and 2x decimation | One thread/output element; horizontal and vertical modes |
+| `upsampleBilinearKernel` (23) | Pixel-center bilinear expansion | One thread/output pixel |
+| `blendCombineKernel` (24) | Laplacian subtraction, coarse blending, reconstruction, feather/byte output modes | One thread/pixel |
+
+### V0 behavior preserved
+
+- Canvas bounds use the four projected corners of B, `ceil(max)-floor(min)+1`, and `Config::canvas_margin`; invalid/invertibility and canvas-size checks follow V0. Canvas geometry and inverse matrices are calculated on CPU as small metadata.
+- Warp uses inverse transforms, checks source coordinates against the closed `[0,width-1] × [0,height-1]` interval, uses bilinear interpolation, rounds with `lround` semantics and writes independent A/B validity masks.
+- Exposure sampling starts at `(x,y)=(2,2)` with stride 6. It retains valid overlap samples with luma in `[25,230]` and mean absolute RGB difference at most 32. CPU applies `nth_element` at `N/2`, requires at least 64 values, clamps gain to `[0.97,1.03]`, and skips gain application when `abs(gain-1)<1e-4`.
+- Row bounds are inclusive min/max x values over valid overlap. Seam energy preserves V0's grayscale coefficients, central differences, zero border gradients, color/gradient/edge weights and boundary term. Invalid locations receive the same `1e9` sentinel, but the DP checks both validity masks before adding energy; that sentinel is not accumulated into a path.
+- DP preserves max horizontal predecessor step 2, transition cost `0.20*abs(dx)`, ascending predecessor iteration, strict `<` tie behavior, endpoint extension and five-row median smoothing. The basic implementation uses one CUDA block with row barriers; a thread processes multiple columns when the ROI is wider than the block. This is correct but intentionally simple and may be a Stage 6 bottleneck. CPU handles only the final argmin/backtracking and median smoothing.
+- Ownership uses the strict `x > seam[y]` condition. The multi-band blend remains patch-local, with the same runtime blend radius/level policy, `[1,4,6,4,1]/16` Gaussian filter, Reflect101 boundary, ceil-half dimensions, pixel-center bilinear upsampling, Laplacian subtraction and coarse-to-fine reconstruction.
+- Crop uses the union of the two validity masks and preserves every valid-content pixel, matching V0.
+
+### Why some work remains on CPU
+
+CPU performs only geometry/metadata work and serial post-processing: projected-corner canvas dimensions and inverse transforms, median exposure selection, final DP argmin/backtracking and median filter, valid-content bounds, diagnostics and crop copy. GPU retains the image-domain calculations of Warp, Exposure collection/application, Seam energy/DP, Composite and Multi-band Blend. No full warped RGB image is copied to the CPU on the normal path; only sparse ratios, row bounds, final DP costs/backpointers, seam coordinates, validity masks and final panorama are transferred. Full intermediate images are downloaded only when `collect_intermediates=true`.
+
+### DP and pyramid implementation notes
+
+`seamDpRowKernel` uses one CTA because ordinary CUDA blocks cannot globally synchronize between rows. The CTA distributes ROI columns across 256 threads and uses `__syncthreads()` between successive rows. This avoids one kernel launch per row and avoids requiring cooperative-grid launch support, but limits Stage 6 DP occupancy. This implementation is a Basic CUDA baseline, not a claim of optimal DP performance.
+
+`pyrDownKernel` is launched twice per pyramid level: horizontal convolution writes an intermediate float buffer; vertical convolution samples even source coordinates and writes the ceil-half output. Reusing one kernel with two modes preserves V0's separable intermediate rounding; it does not fuse the 5×5 filter into one different arithmetic expression. `blendCombineKernel` similarly has explicit modes for Laplacian creation, coarse blend, reconstruction and the feather ablation/output conversion.
+
+### Tests and verification boundary
+
+A new CPU-only target `test_stage6_warp_blend_policy` covers projected canvas geometry, singular-H rejection, exposure median/minimum sample count/clamping, overwrite seam, DP backtracking/fallback, crop bounds and the small-patch pyramid-level rule. It verifies host policies only; it does not compile or execute the `.cu` kernels. The environment used to prepare this source has no `nvcc` or NVIDIA GPU, so CUDA compilation, Compute Sanitizer, Stage 6 V0/V1 numerical parity and real T4 timing remain unverified and must be performed in Colab.
+
+**V1.6 status:** 24/24 planned kernels and 6/6 stage-level APIs have source implementations. The CLI end-to-end V1 pipeline is still deliberately reported as incomplete until the Stage 1–6 APIs are orchestrated and tested together on Tesla T4.

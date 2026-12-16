@@ -67,6 +67,8 @@ if(STITCH_ENABLE_CUDA)
         cuda_v1/src/Stage4MatchingPolicy.cpp
         cuda_v1/src/Stage5V1.cu
         cuda_v1/src/Stage5HomographyPolicy.cpp
+        cuda_v1/src/Stage6V1.cu
+        cuda_v1/src/Stage6WarpBlendPolicy.cpp
     )
     target_include_directories(stitch_cuda_v1 PUBLIC
         include
@@ -102,6 +104,7 @@ else()
         cuda_v1/src/cuda_pipeline_stub.cpp
         cuda_v1/src/Stage4MatchingPolicy.cpp
         cuda_v1/src/Stage5HomographyPolicy.cpp
+        cuda_v1/src/Stage6WarpBlendPolicy.cpp
     )
     target_include_directories(stitch_cuda_v1 PUBLIC include cuda_v1/include)
     target_link_libraries(stitch_cuda_v1 PUBLIC stitch_cuda_common)
@@ -170,6 +173,12 @@ if(BUILD_TESTING)
         cuda_v1/src/Stage5HomographyPolicy.cpp)
     target_include_directories(test_stage5_homography_policy PRIVATE include cuda_v1/include)
     add_test(NAME cuda_v1_stage5_homography_host_policy COMMAND test_stage5_homography_policy)
+
+    add_executable(test_stage6_warp_blend_policy
+        tests/test_stage6_warp_blend_policy.cpp
+        cuda_v1/src/Stage6WarpBlendPolicy.cpp)
+    target_include_directories(test_stage6_warp_blend_policy PRIVATE include cuda_v1/include)
+    add_test(NAME cuda_v1_stage6_warp_blend_host_policy COMMAND test_stage6_warp_blend_policy)
 
     add_executable(test_homography_validation
         tests/test_homography_validation.cpp src/homography.cpp)

@@ -98,3 +98,46 @@ CPU/GPU split. This host implementation is unit-tested in a CPU-only target;
 it does not validate the CUDA `.cu` kernel. CUDA compilation and numerical
 comparison of the full RANSAC output against V0 still require execution on
 Google Colab Tesla T4.
+
+
+## V1.6 – Stage 6 Warp and Blending
+
+`Stage6V1.cu` provides eleven planned CUDA kernels and the stage-level entry point `runStage6WarpBlendV1()`. It takes the original/native-resolution RGB images plus a validated homography mapping B to A. It creates the output canvas, warps both images, estimates/applies exposure gain, finds a seam, performs hard ownership compositing and executes seam-local blending. It returns the cropped panorama and timing/diagnostics. It is not yet invoked from the CLI's end-to-end pipeline.
+
+### Kernel inventory
+
+| No. | Kernel | One thread/CTA computes |
+|---:|---|---|
+| 14 | `inverseWarpKernel` | One canvas pixel: inverse transform, bilinear sample A/B, validity masks |
+| 15 | `collectExposureRatiosKernel` | One sparse overlap sample on the V0 `(2,2)`/stride-6 grid |
+| 16 | `applyExposureGainKernel` | One valid pixel of warped B |
+| 17 | `rowBoundsKernel` | One canvas row: inclusive overlap bounds |
+| 18 | `seamEnergyKernel` | One canvas pixel: color/gradient/edge/boundary cost |
+| 19 | `seamDpRowKernel` | One CTA advances the row-dependent DP; threads stride over ROI columns |
+| 20 | `compositeKernel` | One canvas pixel: ownership or patch insertion mode |
+| 21 | `blendPrepareKernel` | One patch pixel: two float layers and smoothstep mask |
+| 22 | `pyrDownKernel` | One intermediate/output element in horizontal or vertical-decimation pass |
+| 23 | `upsampleBilinearKernel` | One output pixel in pixel-center bilinear upsampling |
+| 24 | `blendCombineKernel` | One pixel in Laplacian, coarse blend, reconstruction or byte-output mode |
+
+### CPU/GPU responsibility
+
+The GPU performs image-domain work. CPU performs projected-corner canvas geometry and matrix inversion, exposure median selection, final DP argmin/backtracking and five-row median smoothing, crop bounds/copy, and diagnostics. The ratio samples and DP backpointer data are small/necessary metadata transfers; the two full warped images stay on the GPU unless `collect_intermediates=true`.
+
+### Numerical details preserved from V0
+
+- Canvas uses V0's two-pixel margin and the same maximum dimension/pixel checks.
+- Inverse warp uses bilinear sampling, closed source-coordinate bounds and independent validity masks.
+- Exposure sampling starts at 2 and advances by 6 pixels in both axes; luma limits are 25 and 230, color-distance limit is 32, minimum count is 64, and gain clamp is `[0.97,1.03]`.
+- Seam gradients are central differences of float grayscale, with zero gradients at the image border. Cost weights are color + `0.22*gradient_difference + 0.018*edge + 8/(distance_to_edge+4)`.
+- The `1e9` invalid-overlap sentinel is written for diagnostic equivalence, but DP checks validity before energy accumulation, as in V0; invalid pixels are not traversed. DP predecessor step is at most 2 and transition penalty is `0.20*abs(dx)`. Strict comparison preserves tie behavior. CPU performs backtracking and median-of-five smoothing.
+- `compositeKernel` uses `x > seam[y]`; equality belongs to A when both masks are valid.
+- Pyramid construction uses the separable 5-tap `[1,4,6,4,1]/16` filter with Reflect101 boundaries, ceil-half dimensions, pixel-center bilinear upsampling and patch-local Laplacian reconstruction.
+
+### Basic CUDA design trade-offs
+
+The DP recurrence depends on the preceding row. To avoid one launch per row or unsupported grid-wide barriers, V1 uses one CTA and synchronizes that CTA after each row. Threads process columns in a grid-stride loop. This is a deliberately simple correctness-first baseline and may underutilize the T4 on wide ROIs. `pyrDownKernel` uses two launch modes (horizontal then vertical/decimation) to retain the same float intermediate as V0. `blendCombineKernel` has operation modes to avoid adding separate kernels for each pixel-wise sub-operation.
+
+### Verification status
+
+`test_stage6_warp_blend_policy` is compiled in CPU-only mode and covers the host-side geometry, exposure median, seam fallback/backtracking, crop and pyramid-level rules. It does not validate CUDA kernels. This package was created without `nvcc` or an NVIDIA device; build/runtime, Compute Sanitizer, V0/V1 image parity and timing must be checked on Google Colab Tesla T4. All six stage APIs now have source implementations (24/24 planned kernels), but the command-line end-to-end V1 orchestration remains incomplete.
