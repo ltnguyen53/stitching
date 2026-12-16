@@ -75,7 +75,11 @@ if(STITCH_ENABLE_CUDA)
         cuda_common/include
         cuda_v1/include
     )
+    # End-to-end V1 orchestration reuses only the agreed CPU helper APIs
+    # (resize, validation split, hold-out evaluation, quality gate and JPEG I/O).
+    # CUDA image/feature/matching/homography/warp computation stays in .cu files.
     target_link_libraries(stitch_cuda_v1 PUBLIC
+        stitching_core
         stitch_cuda_common
         CUDA::cudart
     )
@@ -189,6 +193,10 @@ if(BUILD_TESTING)
     if(Python3_Interpreter_FOUND)
         add_test(NAME command_line_interface
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cli.py $<TARGET_FILE:panorama_stitcher>)
+        if(STITCH_ENABLE_CUDA)
+            set_tests_properties(command_line_interface PROPERTIES
+                ENVIRONMENT "STITCH_TEST_CUDA_ENABLED=1")
+        endif()
         add_test(NAME synthetic_pair_generation
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_synthetic_pair_generation.py)
     endif()

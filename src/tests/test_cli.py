@@ -2,6 +2,7 @@
 from __future__ import annotations
 import subprocess
 import sys
+import os
 from pathlib import Path
 
 
@@ -28,14 +29,27 @@ def main() -> int:
         executable, "missing_left.jpg", "missing_right.jpg", "unused_output.jpg",
         "--version", "0", "--reference-image", "automatic")
     assert "--reference-image accepts only" in invalid_reference.stdout
+    # In a CPU-only build, V1 must fail closed before trying to read the image
+    # paths; in a CUDA-enabled build, this generic CLI test avoids launching an
+    # actual panorama because it has no dataset fixture. The real V1 execution
+    # is exercised by the notebook on the selected GPU with valid image paths.
     cuda_dispatch = run_command(
         executable, "missing_left.jpg", "missing_right.jpg", "unused_output.jpg",
         "--version", "1")
-    assert cuda_dispatch.returncode == 2
-    assert "V1_IMPLEMENTED_KERNELS: 10/24" in cuda_dispatch.stdout
-    assert "V1_IMPLEMENTED_STAGES: 3/6" in cuda_dispatch.stdout
-    assert "V1_PIPELINE_STATUS: INCOMPLETE_PHASE_1_3" in cuda_dispatch.stdout
-    assert "CUDA_BACKEND_COMPILED:" in cuda_dispatch.stdout
+    if os.environ.get("STITCH_TEST_CUDA_ENABLED") == "1":
+        assert "complete six-stage Basic CUDA pipeline" in help_result.stdout
+        # Runtime/device detection should complete and then input loading should
+        # fail on the intentionally missing image, not fall back to V0.
+        assert cuda_dispatch.returncode == 1
+        assert "PROGRAM_ERROR:" in cuda_dispatch.stdout
+        assert "CUDA_DEVICE_NAME:" in cuda_dispatch.stdout
+    else:
+        assert cuda_dispatch.returncode == 2
+        assert "V1_IMPLEMENTED_KERNELS: 24/24" in cuda_dispatch.stdout
+        assert "V1_IMPLEMENTED_STAGES: 6/6" in cuda_dispatch.stdout
+        assert "V1_PIPELINE_STATUS: CUDA_BACKEND_UNAVAILABLE" in cuda_dispatch.stdout
+        assert "CUDA_BACKEND_COMPILED:" in cuda_dispatch.stdout
+    assert "complete six-stage Basic CUDA pipeline" in help_result.stdout
 
     print("Command-line interface regression test: PASS.")
     return 0

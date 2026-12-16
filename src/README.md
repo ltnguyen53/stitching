@@ -392,3 +392,22 @@ CPU performs only geometry/metadata work and serial post-processing: projected-c
 A new CPU-only target `test_stage6_warp_blend_policy` covers projected canvas geometry, singular-H rejection, exposure median/minimum sample count/clamping, overwrite seam, DP backtracking/fallback, crop bounds and the small-patch pyramid-level rule. It verifies host policies only; it does not compile or execute the `.cu` kernels. The environment used to prepare this source has no `nvcc` or NVIDIA GPU, so CUDA compilation, Compute Sanitizer, Stage 6 V0/V1 numerical parity and real T4 timing remain unverified and must be performed in Colab.
 
 **V1.6 status:** 24/24 planned kernels and 6/6 stage-level APIs have source implementations. The CLI end-to-end V1 pipeline is still deliberately reported as incomplete until the Stage 1–6 APIs are orchestrated and tested together on Tesla T4.
+
+
+## CUDA V1.7 — End-to-end integration
+
+The CUDA-enabled `panorama_stitcher --version 1` path now calls `runCudaV1Pipeline()` and composes Stage 1 through Stage 6 in one coordinator stream. Resize, candidate/metadata policies, validation splitting, RANSAC scheduling/refit, canvas geometry, exposure median, seam backtracking/smoothing, crop and quality evaluation remain host-side as documented. Descriptor vectors and image-domain computations remain device-side between their respective stages.
+
+Build on Google Colab with an NVIDIA GPU and CUDA Toolkit:
+
+```bash
+./scripts/build_cuda_colab.sh
+./build-cuda/panorama_stitcher left.jpg right.jpg panorama_v1.jpg \
+  --version 1 --runs 1 --dump-intermediates ./v1_dump
+```
+
+The command exits non-zero when CUDA was not compiled or no CUDA device is available; it never substitutes CPU V0 for V1. A successful run prints `EXECUTION_STATUS: PASS` and `CUDA_V1_PIPELINE_STATUS: FULL_PIPELINE_EXECUTED`. The optional dump directory contains raw grayscale `.f32`, descriptor `.f32x128`, keypoint/match CSV, Homography text, and Stage 6 warp/mask/seam diagnostics. These dumps intentionally incur host-device copies and must not be enabled for performance measurements.
+
+`StageTimes` in V1 report stage wall-clock time (including the host work performed by that stage). The additional `CUDA_STAGE*_RECORDED_DEVICE_MS` fields sum CUDA event intervals exposed by each stage API; their exact inclusion of transfers varies by stage, so use the separate H2D/D2H event totals and do not label the recorded stage totals as pure kernel-only time. Image loading and JPEG saving remain outside the pipeline timer.
+
+CUDA compilation, numerical parity and runtime performance still require execution on the target GPU (Tesla T4). CPU-only CTest does not certify CUDA kernels.

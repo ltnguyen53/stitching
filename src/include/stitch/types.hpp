@@ -206,6 +206,24 @@ struct PipelineStats {
     int working_height_b = 0;
 };
 
+// Additional instrumentation emitted only by the CUDA V1 orchestration.
+// StageTimes remains the wall-clock timing used for fair end-to-end comparison;
+// this structure records the sums of CUDA-event intervals exposed by each
+// stage API, with transfer intervals also reported separately.
+struct CudaPipelineTimingDiagnostics {
+    double stage1_recorded_device_ms = 0.0;
+    double stage2_recorded_device_ms = 0.0;
+    double stage3_recorded_device_ms = 0.0;
+    double stage4_recorded_device_ms = 0.0;
+    double stage5_recorded_device_ms = 0.0;
+    double stage6_recorded_device_ms = 0.0;
+    double host_to_device_ms = 0.0;
+    double device_to_host_ms = 0.0;
+    double total_recorded_device_ms = 0.0;
+    bool intermediates_dumped = false;
+    std::string dump_directory;
+};
+
 struct PipelineResult {
     bool success = true;
     std::string failure_reason;
@@ -214,6 +232,7 @@ struct PipelineResult {
     PipelineStats stats;
     Mat3 estimated_homography_b_to_a;
     bool has_estimated_homography = false;
+    CudaPipelineTimingDiagnostics cuda_timing;
 };
 
 } // namespace stitch

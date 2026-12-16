@@ -6,6 +6,8 @@
 #include <cstddef>
 #include <string>
 
+#include "stitch/types.hpp"
+
 namespace stitch {
 
 struct CudaRuntimeInfo {
@@ -26,7 +28,7 @@ struct CudaRuntimeInfo {
 struct CudaFoundationStatus {
     CudaRuntimeInfo runtime;
     // This flag means that the CUDA runtime and a CUDA device can be initialized.
-    // It does NOT mean that the panorama kernels or the V1 pipeline are complete.
+    // End-to-end execution is performed by runCudaV1Pipeline() after this check.
     bool foundation_ready = false;
     std::string message;
 };
@@ -35,8 +37,20 @@ struct CudaFoundationStatus {
 // CUDA backend was not compiled; the CUDA implementation performs real queries.
 CudaRuntimeInfo queryCudaRuntimeInfo();
 
-// Phase-0 entry point used by `--version 1`. Later phases will extend the V1
-// pipeline behind this stable interface without changing the CPU V0 pipeline.
+// CUDA runtime/device initialization used before the full V1 pipeline call.
 CudaFoundationStatus initializeCudaV1Foundation();
+
+// Execute the complete six-stage CUDA V1 panorama pipeline. Resize remains on
+// the CPU as in the agreed V1 split; Stage 1 receives the resulting working
+// RGB images, while Stage 6 receives the original native-resolution images.
+// `dump_directory` is optional; when non-empty, supported intermediate arrays,
+// metadata and Stage-6 diagnostic images are written for V0/V1 comparison.
+PipelineResult runCudaV1Pipeline(
+    const Image& image_a,
+    const Image& image_b,
+    int working_dimension = 1920,
+    int holdout_offset = 0,
+    const RenderOptions& render_options = RenderOptions{},
+    const std::string& dump_directory = {});
 
 } // namespace stitch

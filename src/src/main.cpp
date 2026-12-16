@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <exception>
 #include <iomanip>
+#include <filesystem>
 #include <iostream>
 #include <numeric>
 #include <stdexcept>
@@ -26,6 +27,7 @@ struct ProgramOptions {
     int validation_offset = 0;
     std::string reference_image = "left";
     bool strict_quality = false;
+    std::string dump_intermediates_directory;
     stitch::RenderOptions render_options;
 };
 
@@ -35,9 +37,9 @@ void printUsage(const char* program_name) {
               << " [--runs N] [--working-dimension PX] [--validation-offset N]"
               << " [--reference-image left|right] [--strict-quality]\n"
               << " [--disable-exposure-compensation] [--disable-seam-finding]"
-              << " [--disable-multiband-blending]\n\n"
+              << " [--disable-multiband-blending] [--dump-intermediates DIR]\n\n"
               << "Version 0: sequential CPU Homography-only reference implementation.\n"
-              << "Version 1: CUDA Basic backend (Stage 1 preprocessing implemented; full pipeline in progress).\n"
+              << "Version 1: complete six-stage Basic CUDA pipeline (requires CUDA build and NVIDIA GPU).\n"
               << "Pipeline: resize -> preprocess -> Harris features -> 128D RootSIFT descriptors -> "
               << "matching -> spatial validation split -> Homography RANSAC/validation -> "
               << "projective warp -> exposure compensation -> seam finding -> multi-band blending -> crop.\n";
@@ -71,6 +73,8 @@ ProgramOptions parseArguments(int argc, char** argv) {
         else if (option == "--validation-offset") options.validation_offset = std::stoi(getArgumentValue(i, argc, argv, option));
         else if (option == "--reference-image") options.reference_image = getArgumentValue(i, argc, argv, option);
         else if (option == "--strict-quality") options.strict_quality = true;
+        else if (option == "--dump-intermediates")
+            options.dump_intermediates_directory = getArgumentValue(i, argc, argv, option);
         else if (option == "--disable-exposure-compensation")
             options.render_options.exposure_compensation = false;
         else if (option == "--disable-seam-finding")
@@ -123,43 +127,44 @@ int main(int argc, char** argv) {
     try {
         const ProgramOptions options = parseArguments(argc, argv);
 
-        // Version 1 is routed through a CUDA-only backend API. Stage 1 and
-        // Stage 2 kernel APIs are implemented, but the remaining stages and
-        // the complete pipeline orchestration are not ready. This diagnostic
-        // entry point never falls back to CPU V0 while claiming to run CUDA.
+        stitch::CudaRuntimeInfo cuda_runtime;
         if (options.version == 1) {
             const stitch::CudaFoundationStatus cuda_status =
                 stitch::initializeCudaV1Foundation();
-            const stitch::CudaRuntimeInfo& runtime = cuda_status.runtime;
+            cuda_runtime = cuda_status.runtime;
 
-            std::cout << "PROGRAM: Panorama stitching - CUDA V1 (implementation in progress)\n"
+            std::cout << "PROGRAM: Panorama stitching - CUDA V1 Basic\n"
                       << "VERSION: 1\n"
-                      << "CUDA_BACKEND_COMPILED: " << (runtime.backend_compiled ? "YES" : "NO") << '\n'
-                      << "CUDA_RUNTIME_AVAILABLE: " << (runtime.runtime_available ? "YES" : "NO") << '\n'
-                      << "CUDA_DEVICE_COUNT: " << runtime.device_count << '\n';
-
-            if (runtime.runtime_available) {
-                std::cout << "CUDA_DEVICE_ORDINAL: " << runtime.device_ordinal << '\n'
-                          << "CUDA_DEVICE_NAME: " << runtime.device_name << '\n'
+                      << "CUDA_BACKEND_COMPILED: " << (cuda_runtime.backend_compiled ? "YES" : "NO") << '\n'
+                      << "CUDA_RUNTIME_AVAILABLE: " << (cuda_runtime.runtime_available ? "YES" : "NO") << '\n'
+                      << "CUDA_DEVICE_COUNT: " << cuda_runtime.device_count << '\n';
+            if (cuda_runtime.runtime_available) {
+                std::cout << "CUDA_DEVICE_ORDINAL: " << cuda_runtime.device_ordinal << '\n'
+                          << "CUDA_DEVICE_NAME: " << cuda_runtime.device_name << '\n'
                           << "CUDA_COMPUTE_CAPABILITY: "
-                          << runtime.compute_capability_major << '.'
-                          << runtime.compute_capability_minor << '\n'
-                          << "CUDA_RUNTIME_VERSION: " << runtime.runtime_version << '\n'
-                          << "CUDA_DRIVER_VERSION: " << runtime.driver_version << '\n'
-                          << "CUDA_TOTAL_MEMORY_BYTES: " << runtime.total_memory_bytes << '\n'
-                          << "CUDA_FREE_MEMORY_BYTES: " << runtime.free_memory_bytes << '\n';
+                          << cuda_runtime.compute_capability_major << '.'
+                          << cuda_runtime.compute_capability_minor << '\n'
+                          << "CUDA_RUNTIME_VERSION: " << cuda_runtime.runtime_version << '\n'
+                          << "CUDA_DRIVER_VERSION: " << cuda_runtime.driver_version << '\n'
+                          << "CUDA_TOTAL_MEMORY_BYTES: " << cuda_runtime.total_memory_bytes << '\n'
+                          << "CUDA_FREE_MEMORY_BYTES: " << cuda_runtime.free_memory_bytes << '\n';
             }
+            if (!cuda_runtime.error_message.empty())
+                std::cout << "CUDA_DIAGNOSTIC: " << cuda_runtime.error_message << '\n';
 
-            if (!runtime.error_message.empty()) {
-                std::cout << "CUDA_DIAGNOSTIC: " << runtime.error_message << '\n';
+            if (!cuda_runtime.backend_compiled || !cuda_runtime.runtime_available) {
+                std::cout << "CUDA_FOUNDATION_STATUS: NOT_READY\n"
+                          << "V1_IMPLEMENTED_KERNELS: 24/24 (SOURCE IMPLEMENTED; RUNTIME NOT VERIFIED)\n"
+                          << "V1_IMPLEMENTED_STAGES: 6/6 (STAGE APIS INTEGRATED IN SOURCE)\n"
+                          << "V1_PIPELINE_STATUS: CUDA_BACKEND_UNAVAILABLE\n"
+                          << "CUDA_STATUS_MESSAGE: " << cuda_status.message << '\n';
+                return 2;
             }
-            std::cout << "CUDA_FOUNDATION_STATUS: "
-                      << (cuda_status.foundation_ready ? "READY" : "NOT_READY") << '\n'
-                      << "V1_IMPLEMENTED_KERNELS: 10/24\n"
-                      << "V1_IMPLEMENTED_STAGES: 3/6 (PREPROCESSING, HARRIS DETECTION, DESCRIPTION; STAGE APIS NOT YET INTEGRATED IN CLI)\n"
-                      << "V1_PIPELINE_STATUS: INCOMPLETE_PHASE_1_3\n"
+            std::cout << "CUDA_FOUNDATION_STATUS: READY\n"
+                      << "V1_IMPLEMENTED_KERNELS: 24/24\n"
+                      << "V1_IMPLEMENTED_STAGES: 6/6\n"
+                      << "V1_PIPELINE_STATUS: READY_TO_EXECUTE\n"
                       << "CUDA_STATUS_MESSAGE: " << cuda_status.message << '\n';
-            return 2; // Intentionally non-zero: the full six-stage V1 panorama is not ready.
         }
 
         const stitch::Image left = stitch::loadJpeg(options.left_image_path);
@@ -168,7 +173,9 @@ int main(int argc, char** argv) {
         const stitch::Image& image_a = use_left_as_reference ? left : right;
         const stitch::Image& image_b = use_left_as_reference ? right : left;
 
-        std::cout << "PROGRAM: Panorama stitching - sequential CPU Homography-only\n"
+        std::cout << "PROGRAM: "
+                  << (options.version == 1 ? "Panorama stitching - CUDA V1 Basic\n"
+                                           : "Panorama stitching - sequential CPU Homography-only\n")
                   << "TRANSFORM_MODEL: GLOBAL_HOMOGRAPHY\n"
                   << "INPUT_LEFT_SIZE: " << left.width << " x " << left.height << " px\n"
                   << "INPUT_RIGHT_SIZE: " << right.width << " x " << right.height << " px\n"
@@ -180,11 +187,30 @@ int main(int argc, char** argv) {
                   << "EXPOSURE_COMPENSATION: " << (options.render_options.exposure_compensation ? "ENABLED" : "DISABLED") << '\n'
                   << "DYNAMIC_PROGRAMMING_SEAM: " << (options.render_options.dynamic_seam_finding ? "ENABLED" : "DISABLED") << '\n'
                   << "MULTIBAND_BLENDING: " << (options.render_options.multi_band_blending ? "ENABLED" : "DISABLED") << '\n'
-                  << "PIPELINE_DESCRIPTION: " << stitch::pipelineDescription() << '\n';
+                  << "PIPELINE_DESCRIPTION: "
+                  << (options.version == 1
+                      ? "CUDA V1: resize(CPU) -> preprocess(GPU) -> Harris(GPU) -> descriptor(GPU) -> "
+                        "matching(GPU distance/nearest-two + CPU policy) -> Homography(GPU fit/score + CPU control) -> "
+                        "warp/exposure/seam/blending(GPU core + CPU metadata/post-processing)"
+                      : stitch::pipelineDescription()) << '\n'
+                  << "INTERMEDIATE_DUMP: "
+                  << (options.dump_intermediates_directory.empty() ? "DISABLED" : options.dump_intermediates_directory) << '\n';
 
-        const stitch::PipelineResult warmup = stitch::runPipeline(
-            image_a, image_b, options.working_dimension, options.validation_offset,
-            options.render_options);
+        // Warm-up and timed runs never write debug intermediates. When requested,
+        // a separate diagnostic execution is performed after timing so disk I/O
+        // and debug D2H copies cannot contaminate the benchmark measurements.
+        const auto run_selected_pipeline = [&]() {
+            if (options.version == 1) {
+                return stitch::runCudaV1Pipeline(
+                    image_a, image_b, options.working_dimension, options.validation_offset,
+                    options.render_options, std::string{});
+            }
+            return stitch::runPipeline(
+                image_a, image_b, options.working_dimension, options.validation_offset,
+                options.render_options);
+        };
+
+        const stitch::PipelineResult warmup = run_selected_pipeline();
         if (!warmup.success) {
             std::cout << "EXECUTION_STATUS: FAIL\nQUALITY_STATUS: FAIL\n"
                       << "QUALITY_FAILURE: " << warmup.failure_reason << '\n';
@@ -203,9 +229,7 @@ int main(int argc, char** argv) {
 
         stitch::PipelineResult final_result;
         for (int run_index = 0; run_index < options.runs; ++run_index) {
-            final_result = stitch::runPipeline(
-                image_a, image_b, options.working_dimension, options.validation_offset,
-            options.render_options);
+            final_result = run_selected_pipeline();
             if (!final_result.success) throw std::runtime_error(final_result.failure_reason);
             resample_times.push_back(final_result.times.resample_ms);
             preprocess_times.push_back(final_result.times.preprocess_ms);
@@ -221,6 +245,18 @@ int main(int argc, char** argv) {
             std::cout << "RUN: " << (run_index + 1) << '/' << options.runs << " - "
                       << std::fixed << std::setprecision(2)
                       << final_result.times.total_ms << " ms\n";
+        }
+
+        if (options.version == 1 && !options.dump_intermediates_directory.empty()) {
+            const stitch::PipelineResult dump_result = stitch::runCudaV1Pipeline(
+                image_a, image_b, options.working_dimension, options.validation_offset,
+                options.render_options, options.dump_intermediates_directory);
+            if (!dump_result.success) {
+                throw std::runtime_error(
+                    "The untimed intermediate-dump execution failed: " + dump_result.failure_reason);
+            }
+            final_result.cuda_timing.intermediates_dumped = true;
+            final_result.cuda_timing.dump_directory = options.dump_intermediates_directory;
         }
 
         stitch::saveJpeg(final_result.panorama, options.panorama_path, 95);
@@ -270,6 +306,23 @@ int main(int argc, char** argv) {
                   << "NORMALIZED_HOLDOUT_RMSE: " << final_result.stats.quality.normalized_holdout_rmse << '\n'
                   << "NORMALIZED_HOLDOUT_P90: " << final_result.stats.quality.normalized_holdout_p90 << '\n'
                   << "QUALITY_STATUS: " << qualityStatusLabel(final_result.stats.quality.status) << '\n';
+
+        if (options.version == 1) {
+            const auto& cuda = final_result.cuda_timing;
+            std::cout << "CUDA_V1_PIPELINE_STATUS: FULL_PIPELINE_EXECUTED\n"
+                      << "CUDA_STAGE1_RECORDED_DEVICE_MS: " << cuda.stage1_recorded_device_ms << '\n'
+                      << "CUDA_STAGE2_RECORDED_DEVICE_MS: " << cuda.stage2_recorded_device_ms << '\n'
+                      << "CUDA_STAGE3_RECORDED_DEVICE_MS: " << cuda.stage3_recorded_device_ms << '\n'
+                      << "CUDA_STAGE4_RECORDED_DEVICE_MS: " << cuda.stage4_recorded_device_ms << '\n'
+                      << "CUDA_STAGE5_RECORDED_DEVICE_MS: " << cuda.stage5_recorded_device_ms << '\n'
+                      << "CUDA_STAGE6_RECORDED_DEVICE_MS: " << cuda.stage6_recorded_device_ms << '\n'
+                      << "CUDA_TOTAL_RECORDED_DEVICE_MS: " << cuda.total_recorded_device_ms << '\n'
+                      << "CUDA_H2D_EVENT_MS: " << cuda.host_to_device_ms << '\n'
+                      << "CUDA_D2H_EVENT_MS: " << cuda.device_to_host_ms << '\n'
+                      << "CUDA_INTERMEDIATES_DUMPED: " << (cuda.intermediates_dumped ? "YES" : "NO") << '\n';
+            if (cuda.intermediates_dumped)
+                std::cout << "CUDA_INTERMEDIATES_DIRECTORY: " << cuda.dump_directory << '\n';
+        }
 
         for (std::size_t level = 0; level < final_result.stats.keypoints_by_octave_a.size(); ++level) {
             std::cout << "KEYPOINTS_IMAGE_A_SCALE_" << (level + 1) << ": "
