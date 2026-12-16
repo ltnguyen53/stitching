@@ -123,10 +123,10 @@ int main(int argc, char** argv) {
     try {
         const ProgramOptions options = parseArguments(argc, argv);
 
-        // Version 1 is routed through a CUDA-only backend API. During Phase 0,
-        // this entry point verifies the build/runtime/device foundation and then
-        // reports that the panorama kernels are not implemented yet. It never
-        // falls back to CPU V0 while claiming to run CUDA.
+        // Version 1 is routed through a CUDA-only backend API. Stage 1 and
+        // Stage 2 kernel APIs are implemented, but the remaining stages and
+        // the complete pipeline orchestration are not ready. This diagnostic
+        // entry point never falls back to CPU V0 while claiming to run CUDA.
         if (options.version == 1) {
             const stitch::CudaFoundationStatus cuda_status =
                 stitch::initializeCudaV1Foundation();
@@ -155,9 +155,9 @@ int main(int argc, char** argv) {
             }
             std::cout << "CUDA_FOUNDATION_STATUS: "
                       << (cuda_status.foundation_ready ? "READY" : "NOT_READY") << '\n'
-                      << "V1_IMPLEMENTED_KERNELS: 3/24\n"
-                      << "V1_IMPLEMENTED_STAGES: 1/6 (PREPROCESSING KERNELS; NOT YET FULLY INTEGRATED)\n"
-                      << "V1_PIPELINE_STATUS: INCOMPLETE_PHASE_1_1\n"
+                      << "V1_IMPLEMENTED_KERNELS: 8/24\n"
+                      << "V1_IMPLEMENTED_STAGES: 2/6 (PREPROCESSING, HARRIS DETECTION; STAGE APIS NOT YET INTEGRATED IN CLI)\n"
+                      << "V1_PIPELINE_STATUS: INCOMPLETE_PHASE_1_2\n"
                       << "CUDA_STATUS_MESSAGE: " << cuda_status.message << '\n';
             return 2; // Intentionally non-zero: the full six-stage V1 panorama is not ready.
         }

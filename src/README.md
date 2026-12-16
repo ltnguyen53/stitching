@@ -66,7 +66,7 @@ ctest --test-dir build-cuda --output-on-failure
 
 Có thể dùng script `scripts/build_cuda_colab.sh` trên Google Colab T4 để thực hiện các bước trên.
 
-**Lưu ý trạng thái:** Phase 0 mới cung cấp CUDA Foundation (runtime/device detection, error handling, memory/image wrappers, stream/event và timing utilities). `--version 1` hiện chỉ kiểm tra nền tảng CUDA và báo `NOT_IMPLEMENTED_PHASE_0`; chưa tạo panorama và không fallback sang CPU V0. Các kernel và pipeline V1 sẽ được thêm ở những giai đoạn tiếp theo.
+**Lưu ý trạng thái:** CUDA V1 hiện đã có CUDA Foundation, Stage 1 Preprocessing và Stage 2 Multi-scale Harris Detection ở dạng các API/kernel theo stage. Tuy nhiên, CLI `--version 1` vẫn chưa chạy full panorama vì các stage Description, Matching, Homography và Warp/Blend chưa được implement/tích hợp. Lựa chọn V1 không fallback sang CPU V0.
 
 Executable được tạo tại `build/panorama_stitcher` hoặc `build-cuda/panorama_stitcher` trên Linux. Trên Windows, executable thường nằm trong thư mục cấu hình tương ứng.
 
@@ -76,13 +76,13 @@ Executable được tạo tại `build/panorama_stitcher` hoặc `build-cuda/pan
 ./build/panorama_stitcher left.jpg right.jpg panorama.jpg --version 0
 ```
 
-Trong Phase 0, có thể kiểm tra dispatcher và trạng thái CUDA bằng:
+Trong giai đoạn V1 chưa đủ sáu stage, có thể kiểm tra dispatcher và trạng thái CUDA bằng:
 
 ```bash
 ./build-cuda/panorama_stitcher left.jpg right.jpg panorama.jpg --version 1
 ```
 
-Lệnh kiểm tra này cố ý trả mã thoát `2` vì V1 chưa có các kernel xử lý panorama ở Phase 0. Nó in rõ CUDA backend đã được build hay chưa, runtime có nhìn thấy GPU hay không và thông tin thiết bị nếu có.
+Lệnh kiểm tra này cố ý trả mã thoát `2` vì V1 chưa có full pipeline panorama. Sau V1.2, source đã có 8/24 kernel thuộc hai stage đầu; lệnh vẫn chỉ báo trạng thái backend/runtime/device và không tuyên bố đã tạo panorama GPU.
 
 Một số tùy chọn:
 
@@ -203,7 +203,8 @@ python scripts/validate_synthetic_homography.py \
 - **V0:** CPU tuần tự Homography-only, là reference implementation. Phần thuật toán V0 không phụ thuộc CUDA.
 - **V1 Phase 0:** CUDA Foundation và version dispatcher đã được thêm trong backend riêng.
 - **V1.1 – Preprocessing:** đã implement ba kernel `rgbToGrayKernel`, `convHorizontalKernel` và `convVerticalKernel` trong `cuda_v1/src/Stage1V1.cu`. Input là ảnh RGB đã resize về working dimension; resize vẫn ở CPU. Kết quả grayscale được giữ trên device memory.
-- **V1 tổng thể:** chưa hoàn thành; chưa thể tạo panorama V1 cho đến khi các Stage 2–6 được implement và tích hợp. Không được dùng trạng thái V1.1 để báo cáo full-pipeline benchmark.
+- **V1.2 – Multi-scale Harris:** đã implement năm kernel mới trong `cuda_v1/src/Stage2V1.cu`: resampling sqrt(2), Sobel products, Harris response, block maximum reduction, NMS và subpixel refinement. Tổng cộng 8/24 kernel thuộc 2/6 stage.
+- **V1 tổng thể:** chưa hoàn thành; chưa thể tạo panorama V1 cho đến khi các Stage 3–6 được implement và tích hợp. Không được dùng trạng thái V1.2 để báo cáo full-pipeline benchmark.
 
 Mọi benchmark V0 phải build với `STITCH_ENABLE_CUDA=OFF` hoặc dùng executable CPU-only để giữ baseline độc lập.
 
@@ -252,9 +253,31 @@ ctest --test-dir build-cuda --output-on-failure
 
 Để tạo build đối chiếu floating-point với V0, có thể bật `-DSTITCH_CUDA_DISABLE_FMAD=ON` (tương đương thêm `--fmad=false` cho CUDA compilation). Đây là build xác minh số học; không mặc định bật trong benchmark hiệu năng.
 
-### Trạng thái sau V1.1
+### Trạng thái sau V1.1 (mốc lịch sử)
 
 - Đã implement: 3/24 kernel, thuộc Stage 1/6.
 - Chưa tích hợp full V1, chưa có panorama output từ V1.
 - CPU-only V0 vẫn build độc lập và là reference.
 - Môi trường phát triển không có `nvcc`/GPU thì chỉ kiểm tra được CPU build; cần build và chạy CUDA thực tế trên Colab Tesla T4 trước khi xác nhận kernel runtime và numerical parity.
+
+## 13. CUDA V1.2 – Multi-scale Harris Detection
+
+Stage 2 có năm kernel mới. Scale-space tiếp tục tái sử dụng hai Gaussian convolution kernel của Stage 1, vì V0 cũng blur ngang/dọc bằng Gaussian 5 tap trước khi bilinear resampling.
+
+| Kernel | CUDA mapping | Công việc |
+|---|---|---|
+| `resampleSqrt2Kernel` | Một thread/output pixel | Bilinear sampling theo tọa độ center-aligned và scale step √2 |
+| `sobelProductsKernel` | Một thread/pixel | Sobel 3×3, ghi `Ix²`, `Iy²`, `IxIy` |
+| `harrisResponseKernel` | Một thread/pixel | Tổng cửa sổ 5×5 bằng double accumulator và Harris formula |
+| `blockMaxKernel` | Một block/response tile | Shared-memory reduction, thread 0 atomic max vào scalar |
+| `nmsSubpixelKernel` | Một thread/pixel | Relative threshold, NMS 9×9, tie-break row-major, subpixel refinement |
+
+V0 dùng integral image double để tính box sum 5×5. V1.2 cộng trực tiếp 25 mẫu với double accumulator trong mỗi thread. Công thức và precision accumulator không đổi, nhưng summation order khác; do đó cần so sánh bằng tolerance, không giả định bit-identical.
+
+Sau NMS, GPU ghi candidate record cố định theo từng pixel (normalized response, subpixel offset, valid flag). CPU giữ nguyên việc sort candidate theo response/y/x trong từng cell 10×8, round-robin quota, per-cell cap, global sorting và cross-scale duplicate removal. Không thêm device-side compaction/top-K trong Basic CUDA.
+
+`runStage2HarrisDetectionV1()` nhận grayscale image đã có trên GPU, xây dựng scale-space trên device và trả `stitch::Keypoint` cùng timing riêng cho GPU và CPU candidate selection. API này hiện là stage-level implementation; CLI chưa chạy full pipeline.
+
+Để kiểm chứng trên Colab T4, so sánh từng scale image, gradient products, Harris response, global max, candidate count/coordinates/offsets và danh sách keypoint cuối. Có thể tạo build numerical-check với `-DSTITCH_CUDA_DISABLE_FMAD=ON`; benchmark hiệu năng không mặc định bật cờ này.
+
+**Trạng thái V1.2:** 8/24 kernel, 2/6 stage đã có source implementation. Môi trường tạo package không có `nvcc`/GPU nên CUDA compilation, runtime, sanitizer và numerical parity thực tế vẫn phải xác nhận trên Colab T4.

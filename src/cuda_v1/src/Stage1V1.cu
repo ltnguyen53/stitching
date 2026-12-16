@@ -340,4 +340,63 @@ PreprocessedDeviceImage runStage1PreprocessingV1(
     return result;
 }
 
+DeviceGrayImage gaussianBlurFixed5TapV1(
+    const DeviceGrayImage& input,
+    CudaStream& stream,
+    float* elapsed_gpu_ms) {
+    if (input.empty()) {
+        throw std::invalid_argument(
+            "The fixed five-tap Gaussian blur received an empty grayscale image.");
+    }
+
+    // V0's downsampleSqrt2() uses this exact five-tap separable filter before
+    // bilinear resampling. Keep the coefficients as float, just as in V0.
+    static constexpr std::array<float, 5> kWeights{{
+        1.0f / 16.0f, 4.0f / 16.0f, 6.0f / 16.0f,
+        4.0f / 16.0f, 1.0f / 16.0f
+    }};
+
+    const std::size_t pixel_count =
+        static_cast<std::size_t>(input.width()) *
+        static_cast<std::size_t>(input.height());
+
+    DeviceBuffer<float> device_weights(kWeights.size());
+    DeviceBuffer<float> horizontal(pixel_count);
+    DeviceGrayImage blurred;
+    blurred.allocate(input.width(), input.height());
+
+    device_weights.copyFromHost(kWeights.data(), kWeights.size(), stream.get());
+
+    const dim3 block(kBlockWidth, kBlockHeight);
+    const dim3 grid(
+        (input.width() + kBlockWidth - 1) / kBlockWidth,
+        (input.height() + kBlockHeight - 1) / kBlockHeight);
+
+    CudaEventTimer timer;
+    timer.start(stream.get());
+
+    convHorizontalKernel<<<grid, block, 0, stream.get()>>>(
+        input.data(), device_weights.data(), horizontal.data(),
+        input.width(), input.height(), 2);
+    STITCH_CUDA_CHECK_LAUNCH("convHorizontalKernel (Harris scale-space)");
+
+    convVerticalKernel<<<grid, block, 0, stream.get()>>>(
+        horizontal.data(), device_weights.data(), blurred.data(),
+        input.width(), input.height(), 2);
+    STITCH_CUDA_CHECK_LAUNCH("convVerticalKernel (Harris scale-space)");
+
+    timer.stop(stream.get());
+    // The temporary horizontal image and weights must remain alive until both
+    // convolution passes have finished. elapsedMilliseconds waits for this
+    // timer's stop event; synchronize explicitly when the caller does not ask
+    // for timing so the same lifetime guarantee always holds.
+    if (elapsed_gpu_ms != nullptr) {
+        *elapsed_gpu_ms = timer.elapsedMilliseconds();
+    } else {
+        stream.synchronize();
+    }
+
+    return blurred;
+}
+
 } // namespace stitch_cuda::v1

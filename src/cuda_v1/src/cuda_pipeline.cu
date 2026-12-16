@@ -19,8 +19,8 @@ CudaFoundationStatus initializeCudaV1Foundation() {
     } else {
         status.message =
             "CUDA runtime and device initialized. Stage 1 preprocessing kernels "
-            "are implemented; the full six-stage V1 panorama pipeline is not "
-            "complete yet.";
+            "and Stage 2 multi-scale Harris detection kernels are implemented; "
+            "the full six-stage V1 panorama pipeline is not complete yet.";
     }
     return status;
 }

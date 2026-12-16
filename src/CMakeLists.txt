@@ -61,6 +61,7 @@ if(STITCH_ENABLE_CUDA)
     add_library(stitch_cuda_v1 STATIC
         cuda_v1/src/cuda_pipeline.cu
         cuda_v1/src/Stage1V1.cu
+        cuda_v1/src/Stage2V1.cu
     )
     target_include_directories(stitch_cuda_v1 PUBLIC
         include

@@ -42,4 +42,16 @@ PreprocessedDeviceImage runStage1PreprocessingV1(
     const stitch::Image& working_rgb,
     CudaStream& stream);
 
+// Reuses Stage 1's separable convolution kernels with the fixed five-tap
+// [1, 4, 6, 4, 1] / 16 filter used by V0's Harris scale-space construction.
+// This is deliberately a host wrapper around the existing horizontal and
+// vertical kernels; it does not introduce extra CUDA kernels into the V1 plan.
+// The returned image is ready for a subsequent operation in the same stream.
+// The wrapper synchronizes before returning because its horizontal temporary
+// buffer and device weights are local RAII objects.
+DeviceGrayImage gaussianBlurFixed5TapV1(
+    const DeviceGrayImage& input,
+    CudaStream& stream,
+    float* elapsed_gpu_ms = nullptr);
+
 } // namespace stitch_cuda::v1

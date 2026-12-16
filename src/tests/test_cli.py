@@ -32,9 +32,9 @@ def main() -> int:
         executable, "missing_left.jpg", "missing_right.jpg", "unused_output.jpg",
         "--version", "1")
     assert cuda_dispatch.returncode == 2
-    assert "V1_IMPLEMENTED_KERNELS: 3/24" in cuda_dispatch.stdout
-    assert "V1_IMPLEMENTED_STAGES: 1/6" in cuda_dispatch.stdout
-    assert "V1_PIPELINE_STATUS: INCOMPLETE_PHASE_1_1" in cuda_dispatch.stdout
+    assert "V1_IMPLEMENTED_KERNELS: 8/24" in cuda_dispatch.stdout
+    assert "V1_IMPLEMENTED_STAGES: 2/6" in cuda_dispatch.stdout
+    assert "V1_PIPELINE_STATUS: INCOMPLETE_PHASE_1_2" in cuda_dispatch.stdout
     assert "CUDA_BACKEND_COMPILED:" in cuda_dispatch.stdout
 
     print("Command-line interface regression test: PASS.")
