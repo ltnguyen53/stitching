@@ -8,6 +8,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(STITCH_ENABLE_CUDA "Build the optional CUDA backend" OFF)
 set(STITCH_CUDA_ARCHITECTURES "75" CACHE STRING
     "CUDA GPU architectures to compile for (Colab Tesla T4 uses 75)")
+option(STITCH_CUDA_DISABLE_FMAD
+    "Disable fused multiply-add in CUDA kernels for V0/V1 numerical comparisons" OFF)
 
 find_package(JPEG REQUIRED)
 
@@ -58,6 +60,7 @@ if(STITCH_ENABLE_CUDA)
 
     add_library(stitch_cuda_v1 STATIC
         cuda_v1/src/cuda_pipeline.cu
+        cuda_v1/src/Stage1V1.cu
     )
     target_include_directories(stitch_cuda_v1 PUBLIC
         include
@@ -77,6 +80,12 @@ if(STITCH_ENABLE_CUDA)
 
     target_compile_definitions(stitch_cuda_common PUBLIC STITCH_ENABLE_CUDA=1)
     target_compile_definitions(stitch_cuda_v1 PUBLIC STITCH_ENABLE_CUDA=1)
+
+    if(STITCH_CUDA_DISABLE_FMAD)
+        target_compile_options(stitch_cuda_v1 PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>
+        )
+    endif()
 else()
     add_library(stitch_cuda_common STATIC
         cuda_common/src/cuda_runtime_stub.cpp

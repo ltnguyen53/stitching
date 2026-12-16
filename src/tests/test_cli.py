@@ -28,12 +28,14 @@ def main() -> int:
         executable, "missing_left.jpg", "missing_right.jpg", "unused_output.jpg",
         "--version", "0", "--reference-image", "automatic")
     assert "--reference-image accepts only" in invalid_reference.stdout
-    phase0_dispatch = run_command(
+    cuda_dispatch = run_command(
         executable, "missing_left.jpg", "missing_right.jpg", "unused_output.jpg",
         "--version", "1")
-    assert phase0_dispatch.returncode == 2
-    assert "V1_PIPELINE_STATUS: NOT_IMPLEMENTED_PHASE_0" in phase0_dispatch.stdout
-    assert "CUDA_BACKEND_COMPILED:" in phase0_dispatch.stdout
+    assert cuda_dispatch.returncode == 2
+    assert "V1_IMPLEMENTED_KERNELS: 3/24" in cuda_dispatch.stdout
+    assert "V1_IMPLEMENTED_STAGES: 1/6" in cuda_dispatch.stdout
+    assert "V1_PIPELINE_STATUS: INCOMPLETE_PHASE_1_1" in cuda_dispatch.stdout
+    assert "CUDA_BACKEND_COMPILED:" in cuda_dispatch.stdout
 
     print("Command-line interface regression test: PASS.")
     return 0

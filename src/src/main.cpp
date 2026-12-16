@@ -37,7 +37,7 @@ void printUsage(const char* program_name) {
               << " [--disable-exposure-compensation] [--disable-seam-finding]"
               << " [--disable-multiband-blending]\n\n"
               << "Version 0: sequential CPU Homography-only reference implementation.\n"
-              << "Version 1: optional CUDA backend (foundation only during Phase 0).\n"
+              << "Version 1: CUDA Basic backend (Stage 1 preprocessing implemented; full pipeline in progress).\n"
               << "Pipeline: resize -> preprocess -> Harris features -> 128D RootSIFT descriptors -> "
               << "matching -> spatial validation split -> Homography RANSAC/validation -> "
               << "projective warp -> exposure compensation -> seam finding -> multi-band blending -> crop.\n";
@@ -132,7 +132,7 @@ int main(int argc, char** argv) {
                 stitch::initializeCudaV1Foundation();
             const stitch::CudaRuntimeInfo& runtime = cuda_status.runtime;
 
-            std::cout << "PROGRAM: Panorama stitching - CUDA V1 foundation\n"
+            std::cout << "PROGRAM: Panorama stitching - CUDA V1 (implementation in progress)\n"
                       << "VERSION: 1\n"
                       << "CUDA_BACKEND_COMPILED: " << (runtime.backend_compiled ? "YES" : "NO") << '\n'
                       << "CUDA_RUNTIME_AVAILABLE: " << (runtime.runtime_available ? "YES" : "NO") << '\n'
@@ -155,9 +155,11 @@ int main(int argc, char** argv) {
             }
             std::cout << "CUDA_FOUNDATION_STATUS: "
                       << (cuda_status.foundation_ready ? "READY" : "NOT_READY") << '\n'
-                      << "V1_PIPELINE_STATUS: NOT_IMPLEMENTED_PHASE_0\n"
+                      << "V1_IMPLEMENTED_KERNELS: 3/24\n"
+                      << "V1_IMPLEMENTED_STAGES: 1/6 (PREPROCESSING KERNELS; NOT YET FULLY INTEGRATED)\n"
+                      << "V1_PIPELINE_STATUS: INCOMPLETE_PHASE_1_1\n"
                       << "CUDA_STATUS_MESSAGE: " << cuda_status.message << '\n';
-            return 2; // Intentionally non-zero: no panorama is produced in Phase 0.
+            return 2; // Intentionally non-zero: the full six-stage V1 panorama is not ready.
         }
 
         const stitch::Image left = stitch::loadJpeg(options.left_image_path);

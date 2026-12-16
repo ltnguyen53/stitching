@@ -1,6 +1,7 @@
-// CUDA V1 foundation entry point.
-// Phase 0 intentionally initializes and reports the CUDA runtime only. The six
-// stage pipelines and their kernels are added in later implementation phases.
+// CUDA V1 initialization entry point.
+// Phase 1.1 has added the three Stage 1 preprocessing kernels. The complete
+// six-stage panorama pipeline is still incomplete, so the CLI must not claim a
+// successful V1 panorama run until all remaining stages are integrated.
 #include "stitch/cuda_backend.hpp"
 
 namespace stitch {
@@ -17,8 +18,9 @@ CudaFoundationStatus initializeCudaV1Foundation() {
         status.message = status.runtime.error_message;
     } else {
         status.message =
-            "CUDA runtime and device initialized. V1 panorama kernels are not "
-            "implemented in Phase 0.";
+            "CUDA runtime and device initialized. Stage 1 preprocessing kernels "
+            "are implemented; the full six-stage V1 panorama pipeline is not "
+            "complete yet.";
     }
     return status;
 }

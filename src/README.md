@@ -193,7 +193,7 @@ python scripts/validate_synthetic_homography.py \
 - `include/stitch/`: kiểu dữ liệu, cấu hình và API công khai; `cuda_backend.hpp` là giao diện dispatcher không phụ thuộc CUDA header.
 - `src/`: implementation C++ của pipeline CPU V0.
 - `cuda_common/`: CUDA error handling, memory/image wrappers, stream/event, timing và runtime query dùng chung.
-- `cuda_v1/`: CUDA V1 types và điểm khởi tạo pipeline V1; các stage kernels sẽ được bổ sung tại đây.
+- `cuda_v1/`: CUDA V1 types, điểm khởi tạo backend và các stage kernels. `Stage1V1.cu` hiện triển khai RGB-to-gray và Gaussian horizontal/vertical; các stage còn lại sẽ được bổ sung theo từng giai đoạn.
 - `scripts/`: chuẩn bị dataset, benchmark, tuning, kiểm tra dữ liệu và build CUDA Colab.
 - `tests/`: regression tests C++ và Python.
 - `REFERENCES.md`: tài liệu tham khảo cho các thuật toán được sử dụng.
@@ -201,8 +201,9 @@ python scripts/validate_synthetic_homography.py \
 ## 11. Phạm vi phiên bản
 
 - **V0:** CPU tuần tự Homography-only, là reference implementation. Phần thuật toán V0 không phụ thuộc CUDA.
-- **V1 Phase 0:** CUDA Foundation và version dispatcher đã được thêm trong backend riêng. Chưa có kernel xử lý sáu stage và chưa tạo panorama.
-- **V1 các giai đoạn tiếp theo:** sẽ bổ sung kernel theo từng stage; không thay đổi thuật toán và tham số V0.
+- **V1 Phase 0:** CUDA Foundation và version dispatcher đã được thêm trong backend riêng.
+- **V1.1 – Preprocessing:** đã implement ba kernel `rgbToGrayKernel`, `convHorizontalKernel` và `convVerticalKernel` trong `cuda_v1/src/Stage1V1.cu`. Input là ảnh RGB đã resize về working dimension; resize vẫn ở CPU. Kết quả grayscale được giữ trên device memory.
+- **V1 tổng thể:** chưa hoàn thành; chưa thể tạo panorama V1 cho đến khi các Stage 2–6 được implement và tích hợp. Không được dùng trạng thái V1.1 để báo cáo full-pipeline benchmark.
 
 Mọi benchmark V0 phải build với `STITCH_ENABLE_CUDA=OFF` hoặc dùng executable CPU-only để giữ baseline độc lập.
 
@@ -216,3 +217,44 @@ The official V0 run enables exposure compensation, dynamic-programming seam find
 - `--disable-multiband-blending` (uses direct feather blending around the selected seam)
 
 Do not use ablation runs as the official V0 timing baseline. The regular benchmark script invokes the executable without these flags, so all three stages remain enabled.
+
+
+## 12. CUDA V1.1 – Preprocessing
+
+Stage 1 trong V1.1 gồm đúng ba kernel cơ bản, mỗi CUDA thread xử lý một pixel đầu ra:
+
+1. `rgbToGrayKernel`: đọc RGB interleaved và tính luminance `((0.299f * R) + (0.587f * G) + (0.114f * B)) / 255.0f`.
+2. `convHorizontalKernel`: convolution Gaussian 1-D theo X, ghi intermediate float image.
+3. `convVerticalKernel`: convolution Gaussian 1-D theo Y, ghi grayscale output cuối cùng.
+
+Các quy tắc giữ từ `src/preprocess.cpp`:
+
+- Sigma lấy từ `makeRuntimeScaleConfig(width, height).preprocess_sigma_px`.
+- Radius bằng `clamp(ceil(3 * sigma), 1, 5)`.
+- Gaussian weights được tính ở host bằng `double`, chuẩn hóa bằng tổng `double`, sau đó lưu dưới dạng `float`.
+- Hai convolution dùng float accumulator và replicate-border (`clamp` tọa độ về pixel biên gần nhất).
+- Không có resize kernel trong V1.1; `resizeToWorkingDimension()` tiếp tục chạy trên CPU theo thiết kế đã thống nhất.
+- Grayscale output được giữ trên GPU để các stage sau có thể đọc trực tiếp. RGB input, weights và horizontal temporary buffer chỉ tồn tại trong thời gian Stage 1.
+
+CUDA thread mapping dùng block 2-D `16 x 16`; grid phủ toàn bộ ảnh và các thread thừa ở mép ảnh return trước khi truy cập memory. Mỗi launch được kiểm tra bằng `cudaGetLastError()`. CUDA Events đo H2D transfer và từng kernel; stream được synchronize trước khi giải phóng temporary buffers để bảo đảm lifetime an toàn.
+
+### Build trên Colab T4
+
+```bash
+cmake -S . -B build-cuda \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DBUILD_TESTING=ON \
+  -DSTITCH_ENABLE_CUDA=ON \
+  -DSTITCH_CUDA_ARCHITECTURES=75
+cmake --build build-cuda --parallel
+ctest --test-dir build-cuda --output-on-failure
+```
+
+Để tạo build đối chiếu floating-point với V0, có thể bật `-DSTITCH_CUDA_DISABLE_FMAD=ON` (tương đương thêm `--fmad=false` cho CUDA compilation). Đây là build xác minh số học; không mặc định bật trong benchmark hiệu năng.
+
+### Trạng thái sau V1.1
+
+- Đã implement: 3/24 kernel, thuộc Stage 1/6.
+- Chưa tích hợp full V1, chưa có panorama output từ V1.
+- CPU-only V0 vẫn build độc lập và là reference.
+- Môi trường phát triển không có `nvcc`/GPU thì chỉ kiểm tra được CPU build; cần build và chạy CUDA thực tế trên Colab Tesla T4 trước khi xác nhận kernel runtime và numerical parity.
